@@ -1,0 +1,221 @@
+"""Tests for the embedders, the model and the LightningModule (tiny random volumes)."""
+
+from pathlib import Path
+
+import lightning as L
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
+from torch.utils.data import DataLoader, Dataset
+
+from brainage.modules.embedder import ConvEncoder, MultiChannelEmbedder, ResBlock, ResEncoder
+
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+CHANNELS = ["R1", "MT", "R2S"]  # data.channels of the default config
+SPATIAL = (16, 16, 16)
+TINY = ["model.age_mean=62.0", "model.age_std=10.0", "model.embedder.encoder.widths=[8,16]", "model.embedder.encoder.embed_dim=12"]
+
+
+def cfg_for(*overrides):
+    with initialize_config_dir(str(CONFIG_DIR), version_base=None):
+        return compose("train", overrides=list(overrides))
+
+
+class FakeBatches(Dataset):
+    """Items shaped like the ``tio.SubjectsLoader`` batches: ``{name: {"data": ...}, "age": ...}``."""
+
+    def __len__(self):
+        return 6
+
+    def __getitem__(self, i):
+        item = {m: {"data": torch.randn(1, *SPATIAL)} for m in CHANNELS}
+        item["age"] = torch.tensor(50.0 + i)
+        item["name"] = f"SUBJ_{i}"
+        return item
+
+
+def test_resblock_changes_channels_and_keeps_shape():
+    block = ResBlock(in_channels=8, out_channels=16, norm_num_groups=4)
+    assert block(torch.randn(2, 8, 6, 6, 6)).shape == (2, 16, 6, 6, 6)
+    assert isinstance(ResBlock(8, norm_num_groups=4).shortcut, torch.nn.Identity)  # out_channels=None
+
+
+def test_resblock_rejects_indivisible_groups():
+    with pytest.raises(ValueError, match="divisible"):
+        ResBlock(in_channels=6, norm_num_groups=4)
+
+
+@pytest.mark.parametrize("encoder", [ConvEncoder, ResEncoder])
+def test_encoder_output_is_a_vector_for_any_size(encoder):
+    enc = encoder(widths=[8, 16], embed_dim=10, norm_num_groups=4)
+    for shape in ((16, 16, 16), (21, 14, 18)):  # global pooling: not tied to the volume size
+        assert enc(torch.randn(2, 1, *shape)).shape == (2, 10)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_multichannel_embedder_concatenates(shared):
+    emb = MultiChannelEmbedder(
+        CHANNELS,
+        lambda: ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4),
+        shared=shared,
+    )
+    out = emb({m: torch.randn(2, 1, *SPATIAL) for m in CHANNELS})
+    assert out.shape == (2, 30) == (2, emb.out_features)
+    assert len(emb.encoders) == (1 if shared else 3)
+
+
+@pytest.mark.parametrize("embedder", ["res", "conv"])
+def test_config_builds_the_module_for_each_embedder(embedder):
+    module = instantiate(cfg_for(f"model/embedder={embedder}", *TINY).model)
+    assert module.channels == CHANNELS
+    assert module.embedder.out_features == 3 * 12
+    assert module.head.layers[0].in_features == 3 * 12
+    type_name = {"res": "ResEncoder", "conv": "ConvEncoder"}[embedder]
+    assert type(module.embedder.encoders["R1"]).__name__ == type_name
+    batch = next(iter(DataLoader(FakeBatches(), batch_size=2)))
+    assert module(module._unpack(batch)[0]).shape == (2,)
+
+
+def test_config_overrides_reach_the_components():
+    cfg = cfg_for(
+        *TINY, "model.optimizer.lr=0.5", "model.head.hidden_dims=[7]", "model.embedder.shared=true"
+    )
+    module = instantiate(cfg.model)
+    opt = module.configure_optimizers()["optimizer"]
+    assert opt.param_groups[0]["lr"] == 0.5
+    assert [l.out_features for l in module.head.layers if isinstance(l, torch.nn.Linear)] == [7, 1]
+    assert len(module.embedder.encoders) == 1
+
+
+def test_scheduler_can_be_disabled():
+    module = instantiate(cfg_for(*TINY, "model.scheduler=null").model)
+    assert isinstance(module.configure_optimizers(), torch.optim.Optimizer)
+
+
+def test_fit_runs_and_logs_years(tmp_path):
+    module = instantiate(cfg_for(*TINY, "model.scheduler.T_max=2", "model.embedder.channel_dropout=0.5").model)
+    loader = DataLoader(FakeBatches(), batch_size=3)
+    trainer = L.Trainer(
+        max_epochs=2, accelerator="cpu", logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, default_root_dir=tmp_path,
+    )
+    trainer.fit(module, loader, loader)
+    assert {"train/loss", "train/mae", "val/loss", "val/mae", "val/rmse"} <= set(trainer.callback_metrics)
+    assert trainer.callback_metrics["val/mae"] > 0
+    batches = trainer.predict(module, loader)
+    assert torch.cat([b["pred"] for b in batches]).shape == (6,)
+    assert [n for b in batches for n in b["name"]] == [f"SUBJ_{i}" for i in range(6)]
+    assert torch.cat([b["age"] for b in batches]).tolist() == [50.0 + i for i in range(6)]
+
+
+@pytest.mark.parametrize(
+    "group, cls",
+    [
+        ("loss=mse", torch.nn.MSELoss),
+        ("loss=huber", torch.nn.HuberLoss),
+        ("optimizer=sgd", torch.optim.SGD),
+        ("optimizer=adamw", torch.optim.AdamW),
+    ],
+)
+def test_loss_and_optimizer_groups_swap(group, cls):
+    module = instantiate(cfg_for(*TINY, f"model/{group}").model)
+    name = group.split("=")[0]
+    obj = module.loss_fn if name == "loss" else module.configure_optimizers()["optimizer"]
+    assert type(obj) is cls
+
+
+def test_scheduler_group_none_gives_constant_lr():
+    cfg = cfg_for(*TINY, "model/scheduler=none")
+    assert cfg.model.scheduler is None
+    assert isinstance(instantiate(cfg.model).configure_optimizers(), torch.optim.Optimizer)
+
+
+def test_channels_come_from_one_place():
+    cfg = cfg_for(*TINY, "data.channels=[T1,T2]")
+    assert list(cfg.channels) == list(cfg.model.channels) == list(cfg.model.embedder.channels) == ["T1", "T2"]
+    assert instantiate(cfg.model).embedder.out_features == 2 * 12
+
+
+def _embedder(channel_dropout, shared=False):
+    return MultiChannelEmbedder(
+        CHANNELS,
+        lambda: ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4),
+        shared=shared,
+        channel_dropout=channel_dropout,
+    )
+
+
+def test_channel_dropout_mask_never_drops_every_channel():
+    emb = _embedder(0.99)
+    drop = emb.dropped_channels(2000)
+    assert drop.shape == (2000, 3) and not drop.all(dim=1).any()
+    assert drop.any(dim=1).float().mean() > 0.9  # and it does drop most of the time
+    assert _embedder(0.0).dropped_channels(50).sum() == 0
+    assert abs(_embedder(0.3).dropped_channels(20000).float().mean() - 0.3) < 0.03
+
+
+def test_channel_dropout_zeroes_whole_volumes_in_training_only():
+    emb = _embedder(0.5)
+    mask = torch.tensor([[True, False, False], [True, True, False], [False, False, False], [False, True, True]])
+    emb.dropped_channels = lambda n, device=None: mask
+    x = {c: torch.randn(4, 1, *SPATIAL) for c in CHANNELS}
+
+    # same weights, no dropout, fed the inputs with the masked volumes zeroed by hand
+    reference = _embedder(0.0)
+    reference.load_state_dict(emb.state_dict())
+    masked = {c: x[c] * (~mask[:, i]).float().view(-1, 1, 1, 1, 1) for i, c in enumerate(CHANNELS)}
+
+    emb.train()
+    assert torch.allclose(emb(x), reference.eval()(masked), atol=1e-5)
+    emb.eval()  # dropout is off in eval mode
+    assert torch.allclose(emb(x), reference(x), atol=1e-5)
+
+
+def test_channel_dropout_is_configurable_and_validated():
+    module = instantiate(cfg_for(*TINY, "model.embedder.channel_dropout=0.4").model)
+    assert module.embedder.channel_dropout == 0.4
+    with pytest.raises(ValueError):
+        _embedder(1.0)
+
+
+@pytest.mark.parametrize("every, expected_train", [(0, 0), (1, 2), (2, 1)])
+def test_empty_cache_callback_cadence(monkeypatch, tmp_path, every, expected_train):
+    from brainage.callbacks import EmptyCache
+
+    calls = []
+    monkeypatch.setattr(EmptyCache, "clear", lambda self: calls.append("clear"))
+    module = instantiate(cfg_for(*TINY).model)
+    loader = DataLoader(FakeBatches(), batch_size=3)  # 2 batches per epoch
+    trainer = L.Trainer(
+        max_epochs=1, accelerator="cpu", logger=False, enable_checkpointing=False, enable_progress_bar=False,
+        enable_model_summary=False, num_sanity_val_steps=0, default_root_dir=tmp_path,
+        callbacks=[EmptyCache(every_n_steps=every)],
+    )
+    trainer.fit(module, loader, loader)
+    # train batches + validation batches (same cadence) + once at the end of validation
+    expected = 0 if every == 0 else expected_train + expected_train + 1
+    assert len(calls) == expected
+    calls.clear()
+    trainer.predict(module, loader)
+    assert len(calls) == expected_train
+
+
+def test_empty_cache_really_frees_when_cuda_exists(monkeypatch):
+    from brainage.callbacks import EmptyCache
+
+    freed = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: freed.append(1))
+    EmptyCache(every_n_steps=1).clear()
+    assert freed == [1]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    EmptyCache(every_n_steps=1).clear()
+    assert freed == [1]  # no CUDA: nothing to do
+
+
+def test_empty_cache_is_off_by_default_and_follows_the_top_level_option():
+    off = cfg_for(*TINY, "trainer.max_epochs=1")
+    assert off.empty_cache_every_n_steps == 0 and off.trainer.callbacks[-1].every_n_steps == 0
+    on = cfg_for(*TINY, "empty_cache_every_n_steps=1")
+    assert on.trainer.callbacks[-1].every_n_steps == 1 and on.trainer.callbacks[-1]._target_.endswith("EmptyCache")

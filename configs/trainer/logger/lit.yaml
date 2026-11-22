@@ -1,0 +1,11 @@
+# @package trainer
+# lightning.ai experiment tracking only (log in first, e.g. `lightning login`). Metrics and
+# hyperparameters are tracked remotely; config.yaml and metrics.pt are uploaded as files. Local
+# files of the logger go to <run folder>/logs/litlogger.
+logger:
+  - _target_: lightning.pytorch.loggers.LitLogger
+    root_dir: ${hydra:runtime.output_dir}/logs/litlogger
+    name: ${name} # experiment name; lightning.ai appends a timestamp, so reruns do not collide
+    teamspace: null # null: your default teamspace
+    log_model: false # true: also upload the checkpoints as model artifacts
+    save_logs: true # capture and upload the terminal output

@@ -1,0 +1,13 @@
+# @package trainer
+# both: the local CSV logs in the run folder, and lightning.ai tracking (see lit.yaml)
+logger:
+  - _target_: lightning.pytorch.loggers.CSVLogger
+    save_dir: ${hydra:runtime.output_dir}
+    name: logs
+    version: ""
+  - _target_: lightning.pytorch.loggers.LitLogger
+    root_dir: ${hydra:runtime.output_dir}/logs/litlogger
+    name: ${name}
+    teamspace: null
+    log_model: false
+    save_logs: true

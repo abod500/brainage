@@ -204,7 +204,7 @@ def test_base_class_requires_a_partition(data_dir):
 def test_hydra_configs_instantiate_and_load(data_dir, name, cls):
     with initialize_config_dir(str(CONFIG_DIR), version_base=None):
         cfg = compose(
-            "config",
+            "train",
             overrides=[
                 f"data={name}",
                 f"data.data_dir={data_dir}",
@@ -212,12 +212,13 @@ def test_hydra_configs_instantiate_and_load(data_dir, name, cls):
                 "data.image_dir=images",
                 "data.batch_size=2",
                 "data.crop=null",  # the real crop does not fit the tiny synthetic volumes
+                "data.resol=1.0",
             ],
         )
     dm = instantiate(cfg.data)
     assert type(dm) is cls
     dm.setup("fit")
-    assert next(iter(dm.train_dataloader()))["r1"]["data"].shape == (2, 1, *SHAPE)
+    assert next(iter(dm.train_dataloader()))["R1"]["data"].shape == (2, 1, *SHAPE)
 
 
 def _load_all(dm) -> list[tio.Subject]:
@@ -254,4 +255,66 @@ def test_crop_from_config_removes_only_background(data_dir):
 def test_no_crop_by_default(data_dir):
     dm = random_dm(data_dir)
     dm.setup("fit")
-    assert dm.crop is None and isinstance(dm.preprocess, ChannelScale)
+    assert dm.crop is None
+    assert [type(t) for t in dm.preprocess.transforms] == [tio.Resample, ChannelScale]  # no Crop
+
+
+def test_unknown_config_keys_are_rejected(data_dir):
+    with pytest.raises(TypeError):
+        random_dm(data_dir, scale_percentil=99.0)  # typo must not be silently ignored
+
+
+def test_channels_can_be_a_list_of_tokens_or_a_key_to_token_mapping(data_dir):
+    as_list = random_dm(data_dir, channels=["R1", "MT"])
+    assert as_list.channels == {"R1": "R1", "MT": "MT"}  # the token is also the key
+    as_list.setup("fit")
+    batch = next(iter(as_list.train_dataloader()))
+    assert "R1" in batch and "MT" in batch and "r1" not in batch
+
+    as_map = random_dm(data_dir, channels={"t1_like": "R1", "mt": "MT"})  # key differs from the token
+    as_map.setup("fit")
+    batch = next(iter(as_map.train_dataloader()))
+    assert batch["t1_like"]["data"].shape[1:] == (1, *SHAPE)
+    assert as_map.channel_scales["t1_like"] == pytest.approx(as_list.channel_scales["R1"], rel=1e-6)
+
+
+
+
+def test_resample_comes_after_the_crop_and_does_not_change_the_scales(data_dir):
+    crop = [1, 1, 2, 0, 0, 2]  # (12, 14, 10) -> (10, 12, 8)
+    plain, small = random_dm(data_dir, crop=crop, resol=1.0), random_dm(data_dir, crop=crop, resol=2.0)
+    plain.setup("fit")
+    small.setup("fit")
+    assert [type(t) for t in small.preprocess.transforms] == [tio.Crop, tio.Resample, ChannelScale]
+    full = next(iter(plain.train_dataloader()))["r1"]["data"]
+    half = next(iter(small.train_dataloader()))["r1"]["data"]
+    assert full.shape[2:] == (10, 12, 8) and half.shape[2:] == (5, 6, 4)  # crop, then 2 mm voxels
+    assert small.channel_scales == plain.channel_scales  # fit on the original volumes
+    assert small.train_set[0]["r1"].spacing == pytest.approx((2.0, 2.0, 2.0))
+
+
+def test_resol_equal_to_the_voxel_size_leaves_the_volume_unchanged(data_dir):
+    dm = random_dm(data_dir, crop=[2, 2, 2, 2, 2, 2], resol=1.0)
+    dm.setup("fit")
+    raw = _load_all(dm)[0]
+    out = dm.get_preprocessing_transform()(raw)
+    torch.testing.assert_close(out["r1"].data, raw["r1"].data[:, 2:-2, 2:-2, 2:-2] / dm.channel_scales["r1"])
+
+
+def test_resampling_keeps_the_intensity_range(data_dir):
+    dm = random_dm(data_dir, resol=2.0)
+    dm.setup("fit")
+    raw = _load_all(dm)[0]
+    out = dm.get_preprocessing_transform()(raw)["r1"].data * dm.channel_scales["r1"]
+    assert out.max() <= raw["r1"].data.max() * 1.0001 and out.max() > 0.5 * raw["r1"].data.max()
+
+
+def test_shape_after_resampling_is_printed_once(data_dir, capsys):
+    dm = random_dm(data_dir, crop=[1, 1, 2, 0, 0, 2], resol=2.0)
+    dm.setup("fit")
+    dm.setup("fit")  # the Trainer calls setup again
+    out = capsys.readouterr().out
+    assert out.count("input after crop") == 1
+    assert "resample to 2.0 mm" in out and "shape (5, 6, 4)" in out and "x 3 channels" in out
+    assert dm.print_input_shape() == (5, 6, 4)  # also returned, without printing again
+    assert capsys.readouterr().out == ""

@@ -1,0 +1,4 @@
+# model.scheduler: stepped every `interval`; T_max follows the trainer's max_epochs
+_target_: torch.optim.lr_scheduler.CosineAnnealingLR
+_partial_: true
+T_max: ${trainer.max_epochs}

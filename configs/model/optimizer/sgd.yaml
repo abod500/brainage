@@ -1,0 +1,6 @@
+_target_: torch.optim.SGD
+_partial_: true
+lr: 1.0e-2
+momentum: 0.9
+nesterov: true
+weight_decay: 1.0e-4

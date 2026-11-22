@@ -112,7 +112,7 @@ def main():
     parser.add_argument("--multiple", type=int, default=16, help="round cropped sizes up to a multiple of this")
     args, overrides = parser.parse_known_args()
     with initialize_config_dir(str(CONFIG_DIR), version_base=None):
-        cfg = compose("config", overrides=overrides)
+        cfg = compose("train", overrides=overrides)
     dm = instantiate(cfg.data)
     dm.prepare_dataset()
     channels = list(dm.channels)

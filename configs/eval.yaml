@@ -1,0 +1,32 @@
+# Evaluate a trained run: `uv run brainage-eval name=<run folder name> [overrides]`
+# The run's saved config.yaml defines the model and the data; its metrics.pt gives the exact
+# train/val split, the channel intensity scales and the age mean/std.
+# Outputs: <runs_dir>/<name>/eval_<split>/{predictions.csv, results.yaml, eval.log}.
+
+name: trial # run folder name under runs_dir (the `name` the run was trained with)
+runs_dir: runs
+checkpoint: best # best | last | a checkpoint file (absolute, or relative to the run's checkpoints/)
+split: val # val | train
+empty_cache_every_n_steps: 0 # torch.cuda.empty_cache + gc after every n-th batch (0: off)
+
+# overrides of the data config saved with the run (null: keep the saved value)
+data:
+  data_dir: null
+  batch_size: null
+  num_workers: null
+  preload: null
+
+trainer:
+  _target_: lightning.Trainer
+  accelerator: auto
+  devices: 1
+  precision: 32-true
+  logger: false
+  enable_checkpointing: false
+  callbacks:
+    - _target_: brainage.callbacks.EmptyCache
+      every_n_steps: ${empty_cache_every_n_steps}
+
+hydra:
+  run:
+    dir: ${runs_dir}/${name}/eval_${split}

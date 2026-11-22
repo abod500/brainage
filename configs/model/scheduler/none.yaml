@@ -1,0 +1,4 @@
+# @package _global_
+# constant learning rate
+model:
+  scheduler: null

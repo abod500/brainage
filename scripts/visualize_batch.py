@@ -32,7 +32,7 @@ def main():
     args, overrides = parser.parse_known_args()
 
     with initialize_config_dir(str(CONFIG_DIR), version_base=None):
-        cfg = compose("config", overrides=overrides)
+        cfg = compose("train", overrides=overrides)
     dm = instantiate(cfg.data)
     dm.setup("fit")
     loader = dm.train_dataloader() if args.split == "train" else dm.val_dataloader()
