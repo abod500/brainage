@@ -1,0 +1,257 @@
+"""Tests for the brain-age datamodules, on small synthetic NIfTI volumes."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torchio as tio
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
+
+from brainage.data.datamodule import (
+    ChannelScale,
+    BrainDataModule,
+    KFoldBrainDataModule,
+    RandomBrainDataModule,
+)
+
+SHAPE = (12, 14, 10)  # deliberately not a multiple of anything patch-like
+N_PATIENTS = 10
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+SUFFIX = {"r1": "R1", "mt": "MT", "r2s": "R2S"}
+CHANNELS = tuple(SUFFIX)
+
+
+@pytest.fixture(scope="module")
+def data_dir(tmp_path_factory) -> Path:
+    """``labels.csv`` plus ``images/<patient>_<R1|MT|R2S>.nii.gz`` with a zero background."""
+    root = tmp_path_factory.mktemp("mpm")
+    (root / "images").mkdir()
+    rng = np.random.default_rng(0)
+    rows = ["patient,age"]
+    for i in range(N_PATIENTS):
+        name = f"SUBJ_{i:02d}"
+        rows.append(f"{name},{20 + 5 * i}")
+        brain = np.zeros(SHAPE, dtype=np.float32)
+        brain[2:-2, 2:-2, 2:-2] = 1
+        for ch, suffix in SUFFIX.items():
+            scale = {"r1": 1000.0, "mt": 2.0, "r2s": 0.1}[ch]
+            vol = brain * rng.uniform(0.1, 1.0, SHAPE).astype(np.float32) * scale
+            tio.ScalarImage(tensor=torch.from_numpy(vol)[None]).save(
+                root / "images" / f"{name}_{suffix}.nii.gz"
+            )
+    (root / "labels.csv").write_text("\n".join(rows) + "\n")
+    return root
+
+
+def kwargs(data_dir: Path, **extra) -> dict:
+    return dict(
+        batch_size=3,
+        data_dir=str(data_dir),
+        label_dir="labels.csv",
+        image_dir="images",
+        num_workers=0,
+        channels=SUFFIX,
+        resol=1.0,
+        drop_last=False,
+        aug_check=False,
+        aug_scale=0.3,
+        preload=False,
+    ) | extra
+
+
+def random_dm(data_dir, **extra) -> RandomBrainDataModule:
+    return RandomBrainDataModule(train_val_ratio=0.8, **kwargs(data_dir, **extra))
+
+
+def kfold_dm(data_dir, fold=0, n_splits=5, **extra) -> KFoldBrainDataModule:
+    return KFoldBrainDataModule(n_splits=n_splits, fold=fold, **kwargs(data_dir, **extra))
+
+
+def test_init_does_no_work(data_dir):
+    dm = random_dm(data_dir)
+    assert dm.subjects is None and dm.metrics is None
+
+
+@pytest.mark.parametrize("make", [random_dm, kfold_dm])
+def test_batches_are_whole_volumes(data_dir, make):
+    dm = make(data_dir)
+    dm.setup("fit")
+    for loader in (dm.train_dataloader(), dm.val_dataloader()):
+        batch = next(iter(loader))
+        for ch in CHANNELS:
+            assert batch[ch]["data"].shape[1:] == (1, *SHAPE)  # the full image, not a patch
+        assert batch["age"].shape[0] == batch["r1"]["data"].shape[0]
+
+
+@pytest.mark.parametrize("make", [random_dm, kfold_dm])
+def test_every_subject_seen_exactly_once_per_epoch(data_dir, make):
+    dm = make(data_dir)
+    dm.setup("fit")
+    for loader, expected in ((dm.train_dataloader(), dm.train_set), (dm.val_dataloader(), dm.val_set)):
+        seen = [n for batch in loader for n in batch["name"]]
+        assert sorted(seen) == sorted(s.name for s in expected.dry_iter())
+
+
+def test_no_patch_sampling_left(data_dir):
+    dm = random_dm(data_dir)
+    dm.setup("fit")
+    assert not hasattr(dm, "patches_train_set") and not hasattr(dm, "sampler")
+
+
+def _pooled_foreground(subjects, ch):
+    return np.concatenate([s[ch].data[s[ch].data != 0].numpy() for s in subjects])
+
+
+def test_channel_scale_is_train_percentile_of_foreground(data_dir):
+    dm = random_dm(data_dir, scale_percentile=99.5)
+    dm.setup("fit")
+    train = [s for s in _load_all(dm) if s.name in set(dm.metrics["patient"].values[dm.metrics.split == "train"])]
+    assert len(train) == len(dm.train_set)
+    for ch in CHANNELS:
+        expected = np.percentile(_pooled_foreground(train, ch), 99.5)
+        assert dm.channel_scales[ch] == pytest.approx(expected, rel=1e-5)
+
+
+def test_channel_scales_are_fit_on_train_subjects_only(data_dir, monkeypatch):
+    dm = random_dm(data_dir)
+    seen = []
+    original = dm.compute_channel_scales
+    monkeypatch.setattr(
+        dm, "compute_channel_scales", lambda subjects: seen.append([s.name for s in subjects]) or original(subjects)
+    )
+    dm.setup("fit")
+    train = list(dm.metrics["patient"].values[dm.metrics.split == "train"])
+    assert seen == [train] and len(train) < N_PATIENTS
+
+
+def test_channel_scales_follow_the_kfold_fold(data_dir):
+    dm = kfold_dm(data_dir, fold=0, n_splits=5)
+    dm.setup("fit")
+    first = dict(dm.channel_scales)
+    dm.fold = 1
+    dm.setup("fit")
+    train = [s for s in _load_all(dm) if s.name in set(dm.metrics["patient"].values[dm.metrics.split == "train"])]
+    assert dm.metrics.attrs["fold"] == 1 and dm.channel_scales != first
+    for ch in CHANNELS:
+        expected = np.percentile(_pooled_foreground(train, ch), 99.5)
+        assert dm.channel_scales[ch] == pytest.approx(expected, rel=1e-5)
+        assert dm.metrics.intensity_scale.sel(channel=ch).item() == pytest.approx(expected, rel=1e-5)
+
+
+def test_preprocessing_divides_each_channel_by_its_scale(data_dir):
+    dm = random_dm(data_dir)
+    dm.setup("fit")
+    raw = _load_all(dm)[0]
+    scaled = dm.get_preprocessing_transform()(raw)
+    for ch in CHANNELS:
+        torch.testing.assert_close(scaled[ch].data, raw[ch].data / dm.channel_scales[ch])
+    # near 1 at the top of the range, so channels with very different units are comparable
+    assert all(0.5 < scaled[ch].data.max() < 1.5 for ch in CHANNELS)
+
+
+def test_metrics_hold_scales_and_split(data_dir):
+    dm = kfold_dm(data_dir, fold=1, n_splits=5)
+    dm.setup("fit")
+    m = dm.metrics
+    assert list(m.intensity_scale.channel.values) == list(CHANNELS)
+    assert m.intensity_scale.attrs["percentile"] == 99.5
+    for i, ch in enumerate(CHANNELS):
+        assert m.intensity_scale.values[i] == pytest.approx(dm.channel_scales[ch])
+    assert set(m.split.values) == {"train", "val"}
+    assert m.attrs["fold"] == 1
+    assert (m.split == "val").sum() == N_PATIENTS // 5
+
+
+def test_setup_twice_is_idempotent(data_dir):
+    dm = random_dm(data_dir)
+    dm.setup("fit")
+    scales, subjects = dict(dm.channel_scales), dm.subjects
+    dm.setup("validate")
+    assert dm.channel_scales == scales and dm.subjects is subjects
+
+
+def test_random_partition(data_dir):
+    dm = random_dm(data_dir, seed=3)
+    names = [f"SUBJ_{i:02d}" for i in range(N_PATIENTS)]
+    p = dm._partition_subjects(names)
+    assert len(p.val) == 2 and sorted(p.train + p.val) == names
+    assert p == random_dm(data_dir, seed=3)._partition_subjects(names)  # reproducible
+    assert p != random_dm(data_dir, seed=4)._partition_subjects(names)
+
+
+def test_kfold_partitions_validate_each_patient_once(data_dir):
+    names = [f"SUBJ_{i:02d}" for i in range(N_PATIENTS)]
+    parts = [kfold_dm(data_dir, fold=f, n_splits=3)._partition_subjects(names) for f in range(3)]
+    assert sorted(sum((p.val for p in parts), [])) == names
+    assert all(set(p.train).isdisjoint(p.val) and len(p.train) + len(p.val) == N_PATIENTS for p in parts)
+    assert sorted(len(p.val) for p in parts) == [3, 3, 4]
+
+
+def test_kfold_rejects_bad_fold(data_dir):
+    with pytest.raises(ValueError):
+        kfold_dm(data_dir, fold=5, n_splits=5)
+
+
+def test_base_class_requires_a_partition(data_dir):
+    dm = BrainDataModule(**kwargs(data_dir))
+    with pytest.raises(NotImplementedError):
+        dm.setup("fit")
+
+
+@pytest.mark.parametrize("name, cls", [("random", RandomBrainDataModule), ("kfold", KFoldBrainDataModule)])
+def test_hydra_configs_instantiate_and_load(data_dir, name, cls):
+    with initialize_config_dir(str(CONFIG_DIR), version_base=None):
+        cfg = compose(
+            "config",
+            overrides=[
+                f"data={name}",
+                f"data.data_dir={data_dir}",
+                "data.label_dir=labels.csv",
+                "data.image_dir=images",
+                "data.batch_size=2",
+                "data.crop=null",  # the real crop does not fit the tiny synthetic volumes
+            ],
+        )
+    dm = instantiate(cfg.data)
+    assert type(dm) is cls
+    dm.setup("fit")
+    assert next(iter(dm.train_dataloader()))["r1"]["data"].shape == (2, 1, *SHAPE)
+
+
+def _load_all(dm) -> list[tio.Subject]:
+    for s in dm.subjects:
+        s.load()
+    return dm.subjects
+
+
+def test_only_configured_channels_are_loaded(data_dir):
+    dm = random_dm(data_dir, channels={"r1": "R1", "r2s": "R2S"})
+    dm.setup("fit")
+    for subject in dm.subjects:
+        assert {k for k, v in subject.items() if isinstance(v, tio.Image)} == {"r1", "r2s"}
+    assert set(dm.channel_scales) == {"r1", "r2s"}
+    assert list(dm.metrics.intensity_scale.channel.values) == ["r1", "r2s"]
+    batch = next(iter(dm.train_dataloader()))
+    assert "mt" not in batch and batch["r1"]["data"].shape[1] == 1
+
+
+def test_crop_from_config_removes_only_background(data_dir):
+    # the synthetic brain fills [2:-2] on every axis, so 2 voxels per side is all background
+    plain, cropped = random_dm(data_dir), random_dm(data_dir, crop=[2, 2, 2, 2, 2, 2])
+    plain.setup("fit")
+    cropped.setup("fit")
+    assert cropped.channel_scales == plain.channel_scales  # background is excluded from the scales
+    raw = _load_all(plain)[0]
+    out = cropped.get_preprocessing_transform()(raw)
+    expected = raw["r1"].data[:, 2:-2, 2:-2, 2:-2] / plain.channel_scales["r1"]
+    torch.testing.assert_close(out["r1"].data, expected)
+    batch = next(iter(cropped.train_dataloader()))
+    assert batch["mt"]["data"].shape[1:] == (1, 8, 10, 6)
+
+
+def test_no_crop_by_default(data_dir):
+    dm = random_dm(data_dir)
+    dm.setup("fit")
+    assert dm.crop is None and isinstance(dm.preprocess, ChannelScale)

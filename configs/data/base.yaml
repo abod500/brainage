@@ -1,0 +1,29 @@
+# paths (data_dir is relative to the working directory)
+data_dir: data/
+label_dir: subject_age_distribution.csv
+image_dir: MPM_skullstripped_anonymized_v3_subsample_350_unique
+
+# input channels: name -> token in the image filename (`<patient>*<token>*nii.gz`)
+channels:
+  r1: R1
+  mt: MT
+  r2s: R2S
+
+# seed for the (random) patient split
+seed: 0
+
+batch_size: 4
+num_workers: 0
+drop_last: true
+preload: false
+
+# preprocessing / augmentation
+resol: 1.0
+# voxels cropped per side, tio.Crop order [x_ini, x_fin, y_ini, y_fin, z_ini, z_fin]
+# (ini = index 0 side). Must only remove background and give multiples of 16:
+# see scripts/crop_background.py (--multiple 16).
+# null disables cropping.
+crop: [16, 0, 57, 7, 9, 7]
+aug_check: false
+aug_scale: 0.3
+scale_percentile: 99.5

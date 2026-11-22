@@ -1,0 +1,3 @@
+defaults:
+  - data: random
+  - _self_
