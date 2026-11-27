@@ -1,5 +1,4 @@
 # @package trainer
-# local only: <run folder>/logs/{metrics.csv, hparams.yaml}
 logger:
   - _target_: lightning.pytorch.loggers.CSVLogger
     save_dir: ${hydra:runtime.output_dir}

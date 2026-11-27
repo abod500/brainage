@@ -1,29 +1,16 @@
-# --- paths (relative to the directory training is launched from) ---
 data_dir: data/
 label_dir: subject_age_distribution.csv
 image_dir: MPM_skullstripped_anonymized_v3_subsample_350_unique
-
-# input channels: each entry is the token in the image filename (`<patient>*<token>*nii.gz`) and
-# also the channel's key in batches, plots and metrics.pt. If the key should differ from the
-# token, give a mapping instead: {key: token}.
-channels: [R1, MT, R2S]
-
+channels: ${channels}
 seed: ${seed}
 
-# --- loading ---
-batch_size: 1
+batch_size: 2
 num_workers: 0
 drop_last: true
-preload: false # keep every volume in memory
+preload: false
 
-# --- preprocessing / augmentation ---
-# voxel size in mm (isotropic) the volumes are resampled to with tio.Resample, after the crop (with
-# anti-aliasing). The volumes are ~1 mm: 1.0 keeps them as they are, 2.0 gives 8x fewer voxels.
-resol: 2.0
-# voxels cropped per side, tio.Crop order [x_ini, x_fin, y_ini, y_fin, z_ini, z_fin]
-# (ini = index 0 side). Must only remove background and give multiples of 16:
-# see scripts/crop_background.py (--multiple 16). null disables cropping.
-crop: [16, 0, 57, 7, 9, 7]
-scale_percentile: 99.5 # channels are divided by this percentile of the train foreground
-aug_check: false # apply the augmentation transform
-aug_scale: 0.3
+crop: [16, 0, 57, 7, 9, 7] # tio.Crop [x_ini, x_fin, y_ini, y_fin, z_ini, z_fin], see scripts/crop_background.py
+resol: 2.0 # isotropic voxel size (mm) after the crop
+scale_percentile: 99.5
+flip_prob: 0.5
+flip_axes: [2] # axis 2 is left-right

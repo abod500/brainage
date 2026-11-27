@@ -1,25 +1,19 @@
-# BrainAgeModule: embedder (one vector per channel) -> concat -> head -> age
 defaults:
-  - embedder: conv # res | conv
+  - embedder: res # res | conv | fusion
   - loss: mse # l1 | mse | huber
   - optimizer: adamw # adamw | sgd
   - scheduler: cosine # cosine | none
   - _self_
 
 _target_: brainage.models.lightning.BrainAgeModule
-
 channels: ${channels}
 
-# regression head, built with in_features = the concatenated embedding size
 head:
   _target_: brainage.modules.head.MLPHead
   _partial_: true
-  hidden_dims: [192, 64]
+  hidden_dims: [256, 256, 256, 256]
   out_features: 1
   activation: SiLU
-  dropout: 0.1
+  dropout: 0.05
 
-# the model predicts (age - age_mean) / age_std (years). null: computed on the train
-# patients at the start of training, printed and stored in metrics.nc
-age_mean: 61.561
-age_std: 9.967
+age_scale: null # target = age / age_scale; null: data.scale_percentile of the train ages

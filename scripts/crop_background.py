@@ -1,32 +1,11 @@
-"""Find how far the volumes can be cropped without touching any brain voxel.
+"""Find the largest crop that removes only background (zero in every channel of every subject).
 
-    uv run python scripts/crop_background.py --out crop.png --multiple 16
-    uv run python scripts/crop_background.py data.preload=false
+    uv run python scripts/crop_background.py --out crop.png --multiple 16 [hydra overrides]
 
-Everything that is not ``--out`` / ``--multiple`` is passed to Hydra as config overrides.
-
-With ``--multiple N`` (default 16, as a U-Net needs) the cropped size of every axis is rounded
-*up* to a multiple of N by cropping less, so only extra background is kept and nothing is
-padded. The voxels given back come from the top margin first, then the bottom one.
-
-The foreground of a subject is every voxel that is non-zero in *any* configured channel
-(the images are skull-stripped, so the background is exactly 0). For each axis the script
-measures the background margin at the low end ("bottom", index 0) and at the high end
-("top") that is empty in *every* subject, prints the actual shape(s), and then crops the
-margins sequentially, printing the shape after each step, in two orders:
-
-* smallest-first: sides sorted by ascending margin (bottom wins ties);
-* bottom-first: all bottom (low-index) sides, then all top sides.
-
-The final shape is the same for both orders; only the path to it differs. Volumes are
-read one at a time, so memory stays at one subject plus one counter volume.
-
-The figure shows, for each viewing direction, the fraction of subjects that have brain at
-each position (max over the projected axis) with the common crop box in red.
+Cropped sizes are rounded up to a multiple of ``--multiple`` by cropping less; prints the ``crop`` config line.
 """
 
 import argparse
-from pathlib import Path
 
 import matplotlib
 
@@ -37,7 +16,8 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from tqdm import tqdm
 
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+from brainage import CONFIG_DIR
+
 AXES = "xyz"
 
 
@@ -76,10 +56,7 @@ def round_up_to_multiple(shape, margins, multiple):
 
 
 def crop_sequence(shape, margins, order):
-    """Yield ``(label, shape after the step)`` while cropping each side's whole margin.
-
-    ``margins`` maps ``(axis, side)`` with side 0 = bottom (low index), 1 = top.
-    """
+    """Yield ``(label, shape)`` after cropping each ``(axis, side)`` margin in turn (side 0: low index)."""
     shape = list(shape)
     for axis, side in order:
         shape[axis] -= margins[axis, side]
@@ -119,7 +96,7 @@ def main():
 
     shapes, lows, highs = {}, [], []
     n_counted = 0
-    counts = None  # per-voxel number of subjects with brain (most common shape only, see below)
+    counts = None  # per-voxel number of subjects with brain (first shape seen only)
     for subject in tqdm(dm.subjects, desc="foreground extent"):
         subject.load()
         mask = foreground_mask(subject, channels)

@@ -1,13 +1,15 @@
-"""Regression head: MLP from the concatenated embedding to a single value."""
+"""Regression head."""
 
 from collections.abc import Sequence
 
 import torch
 from torch import nn
 
+from brainage.modules.blocks import make_act
+
 
 class MLPHead(nn.Module):
-    """``in_features -> hidden_dims... -> out_features`` (``hidden_dims=[]`` is a linear regressor)."""
+    """MLP ``in_features -> hidden_dims... -> out_features`` (``hidden_dims=[]``: linear regressor)."""
 
     def __init__(
         self,
@@ -21,7 +23,7 @@ class MLPHead(nn.Module):
         layers: list[nn.Module] = []
         prev = in_features
         for dim in hidden_dims:
-            layers += [nn.Linear(prev, int(dim)), getattr(nn, activation)(), nn.Dropout(dropout)]
+            layers += [nn.Linear(prev, int(dim)), make_act(activation), nn.Dropout(dropout)]
             prev = int(dim)
         layers.append(nn.Linear(prev, out_features))
         self.layers = nn.Sequential(*layers)

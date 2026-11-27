@@ -1,64 +1,32 @@
-"""LightningDataModules for the MPM brain-age dataset.
+"""LightningDataModules for the MPM brain-age dataset: whole volumes, seeded patient splits."""
 
-Meant to be built with Hydra (``_target_: brainage.data.datamodule.RandomBrainDataModule``)
-and passed to a Lightning ``Trainer``: ``__init__`` only stores plain config values, and all
-the work (loading patients/subjects, channel scales, partitioning, datasets) happens in
-``setup``, which the ``Trainer`` calls.
-"""
+import json
 from dataclasses import dataclass
 from pathlib import Path
-import json
-import os
 
 import lightning as L
-import torchio as tio
-import xarray as xr
-from tqdm import tqdm
-
-from torchio.data import SubjectsLoader
-
 import numpy as np
 import pandas as pd
 import torch
+import torchio as tio
+import xarray as xr
+from torchio.data import SubjectsLoader
+from tqdm import tqdm
+
+from brainage.data.stats import foreground_percentiles
+from brainage.data.transforms import ChannelScale, RoundedResample
 
 
 def load_patients(label_path) -> xr.Dataset:
-    """Read the label CSV (first column patient id, second age) into one entry per patient."""
-    patients_df = pd.read_csv(label_path)
-    id_col, age_col = patients_df.columns[:2]
-    ages = patients_df.groupby(id_col, sort=True)[age_col].mean().rename("age").rename_axis("patient")
+    """One entry per patient (mean age) from a CSV whose first two columns are patient id and age."""
+    df = pd.read_csv(label_path)
+    id_col, age_col = df.columns[:2]
+    ages = df.groupby(id_col, sort=True)[age_col].mean().rename("age").rename_axis("patient")
     return xr.Dataset.from_dataframe(ages.to_frame()).set_coords("age")
 
 
-class ChannelScale(tio.IntensityTransform):
-    """Divide each channel by a fixed, precomputed scale (``{channel name: scale}``)."""
-
-    def __init__(self, scales: dict[str, float], **kwargs):
-        super().__init__(**kwargs)
-        self.scales = dict(scales)
-        self.args_names = ["scales"]
-
-    def apply_transform(self, subject: tio.Subject) -> tio.Subject:
-        for name, scale in self.scales.items():
-            subject[name].set_data(subject[name].data / scale)
-        return subject
-
-
-@dataclass
-class Partition:
-    """Names of the patients in the train and validation sets (``fold`` for k-fold only)."""
-
-    train: list[str]
-    val: list[str]
-    fold: int | None = None
-
-
 def preprocessing_from_metrics(metrics: xr.Dataset) -> dict:
-    """The datamodule settings a metrics file was made with (config keys ``channels``, ``crop``,
-    ``resol``, ``scale_percentile``), so that data built from the file is preprocessed the same way.
-
-    ``channels`` is a list when every key is its own filename token, else a ``{key: token}`` mapping.
-    """
+    """The ``channels`` / ``crop`` / ``resol`` / ``scale_percentile`` a metrics file was made with."""
     channels = json.loads(metrics.attrs["channels"])
     return {
         "channels": list(channels) if all(k == v for k, v in channels.items()) else channels,
@@ -68,14 +36,21 @@ def preprocessing_from_metrics(metrics: xr.Dataset) -> dict:
     }
 
 
-class BrainDataModule(L.LightningDataModule):
-    """Base datamodule: loads the subjects and builds whole-volume loaders.
+@dataclass
+class Partition:
+    """Patient names of the train and validation sets (``fold`` for k-fold only)."""
 
-    Subclasses decide how patients are split by implementing ``_partition_subjects``.
-    ``channels`` is a list of filename tokens (each also the channel's key) or a ``{key: token}``
-    mapping. Every argument is a plain config value, so subclasses can be created with
-    ``hydra.utils.instantiate``. After ``setup``, ``self.metrics`` is an ``xarray.Dataset``
-    holding the ``split`` tag per patient and the ``intensity_scale`` per channel.
+    train: list[str]
+    val: list[str]
+    fold: int | None = None
+
+
+class BrainDataModule(L.LightningDataModule):
+    """Base datamodule; subclasses implement ``_partition_subjects``.
+
+    ``channels`` is a list of filename tokens (``<patient>*<token>*nii.gz``, each also the batch key)
+    or a ``{key: token}`` mapping. ``__init__`` only stores config values; ``setup`` does the work and
+    leaves ``self.metrics``, an xarray with the split, channel scales and preprocessing attributes.
     """
 
     def __init__(
@@ -88,26 +63,25 @@ class BrainDataModule(L.LightningDataModule):
         channels: list[str] | dict[str, str],
         resol: float,
         drop_last: bool,
-        aug_check: bool,
-        aug_scale: float,
         preload: bool,
         seed: int = 0,
         scale_percentile: float = 99.5,
         crop: list[int] | None = None,
+        flip_prob: float = 0.0,
+        flip_axes: list[int] | int = 0,
     ):
         super().__init__()
         self.batch_size = batch_size
         self.data_dir = data_dir
-        self.label_dir = Path(os.path.join(self.data_dir, label_dir))
-        self.image_dir = Path(os.path.join(self.data_dir, image_dir))
+        self.label_dir = Path(data_dir) / label_dir
+        self.image_dir = Path(data_dir) / image_dir
         self.num_workers = num_workers
-        # name -> filename token; a plain list uses each token as its own name
         pairs = channels.items() if hasattr(channels, "items") else [(c, c) for c in channels]
         self.channels = {str(name): str(token) for name, token in pairs}
         self.resol = resol
         self.drop_last = drop_last
-        self.aug_check = aug_check
-        self.aug_scale = aug_scale
+        self.flip_prob = flip_prob
+        self.flip_axes = flip_axes if isinstance(flip_axes, int) else tuple(flip_axes)
         self.preload = preload
         self.seed = seed
         self.scale_percentile = scale_percentile
@@ -118,10 +92,11 @@ class BrainDataModule(L.LightningDataModule):
         self.metrics = None
         self.channel_scales = None
         self._scales_train = None  # train patients the cached channel_scales were fit on
-        self._restored_partition = None  # set by restore_metrics
+        self._restored_partition = None
         self._shape_printed = False
 
     def prepare_dataset(self):
+        """Read the labels and build one ``tio.Subject`` per patient (loaded now only if ``preload``)."""
         self.patients_ds = load_patients(self.label_dir)
         self.patients = self.patients_ds.patient.values.tolist()
         self.subjects = []
@@ -130,94 +105,29 @@ class BrainDataModule(L.LightningDataModule):
                 name: tio.ScalarImage(self.image_dir.glob(f"{patient}*{token}*nii.gz"))
                 for name, token in self.channels.items()
             }
-            subject = tio.Subject(**images, name=patient, age=age)
-            self.subjects.append(subject)
-
+            self.subjects.append(tio.Subject(**images, name=patient, age=age))
         if self.preload:
             for subject in tqdm(self.subjects):
                 subject.load()
 
-    def _foreground_keys(self, subject: tio.Subject, name: str) -> tuple[np.ndarray, np.ndarray]:
-        """Foreground (non-zero) voxels of one channel and their order-preserving uint32 keys."""
-        values = subject[name].data.numpy().astype(np.float32, copy=False).ravel()
-        values = values[values != 0]
-        bits = values.view(np.uint32)
-        keys = np.where(bits >> 31, ~bits, bits | np.uint32(0x80000000))
-        return values, keys
-
-    def _for_each_subject(self, subjects):
-        """Yield the subjects one at a time, unloading each afterwards unless ``preload``."""
-        for subject in tqdm(subjects, desc="channel scales"):
-            subject.load()
-            yield subject
-            if not self.preload:
-                subject.unload()
-
     def compute_channel_scales(self, subjects: list[tio.Subject]) -> dict[str, float]:
-        """``scale_percentile`` of each channel's intensities over ``subjects`` (the train set).
+        """``scale_percentile`` of each channel's foreground (non-zero, i.e. skull-stripped brain) voxels."""
+        return foreground_percentiles(subjects, list(self.channels), self.scale_percentile, unload=not self.preload)
 
-        Computed on foreground (non-zero) voxels only, since the
-        images are skull-stripped and the background would otherwise dominate. The
-        result equals ``np.percentile`` of the pooled voxels but never holds more than
-        one subject in memory: pass 1 histograms the voxels on the top 16 bits of their
-        float32 representation (no value range needed), pass 2 keeps only the voxels in
-        the bin(s) holding the percentile ranks and interpolates exactly.
-        """
-        n_bins = 1 << 16
-        counts = {name: np.zeros(n_bins, dtype=np.int64) for name in self.channels}
-        for subject in self._for_each_subject(subjects):
-            for name in self.channels:
-                _, keys = self._foreground_keys(subject, name)
-                counts[name] += np.bincount(keys >> 16, minlength=n_bins)
-
-        # Ranks (0-based, in the sorted pooled voxels) np.percentile interpolates between
-        targets = {}
-        for name in self.channels:
-            total = int(counts[name].sum())
-            position = self.scale_percentile / 100 * (total - 1)
-            lo = int(np.floor(position))
-            hi = min(lo + 1, total - 1)
-            cum = np.cumsum(counts[name])
-            bins = [int(np.searchsorted(cum, rank, side="right")) for rank in (lo, hi)]
-            below = int(cum[bins[0]] - counts[name][bins[0]])  # voxels in bins before the first
-            targets[name] = (bins, lo - below, hi - below, position - lo)
-
-        kept = {name: [] for name in self.channels}
-        for subject in self._for_each_subject(subjects):
-            for name in self.channels:
-                values, keys = self._foreground_keys(subject, name)
-                wanted = np.isin(keys >> 16, targets[name][0])
-                kept[name].append(values[wanted])
-
-        scales = {}
-        for name in self.channels:
-            _, lo, hi, frac = targets[name]
-            values = np.sort(np.concatenate(kept[name])).astype(np.float64)
-            scales[name] = float(values[lo] + (values[hi] - values[lo]) * frac)
-        return scales
-
-    def get_preprocessing_transform(self):
-        """Optional ``tio.Crop`` (``crop``), ``tio.Resample`` to ``resol`` mm (after the crop), then
-        channel-wise scaling by the train-set percentile (see ``compute_channel_scales``).
-
-        Resampling to the voxel size the images already have leaves them unchanged; a larger
-        ``resol`` downsamples (with anti-aliasing). The scales are fit on the original volumes: the
-        crop only removes background and the resampling keeps the intensity range, so they do not
-        depend on either.
-        """
-        steps = []
-        if self.crop is not None:
-            steps.append(tio.Crop(self.crop))
-        steps.append(tio.Resample(self.resol, antialias=True))
-        steps.append(ChannelScale(self.channel_scales))
+    def get_preprocessing_transform(self) -> tio.Compose:
+        """Optional crop, resample to ``resol`` mm, divide by the channel scales."""
+        steps = [] if self.crop is None else [tio.Crop(self.crop)]
+        steps += [RoundedResample(self.resol, antialias=True), ChannelScale(self.channel_scales)]
         return tio.Compose(steps)
 
-    def get_augmentation_transform(self):
-        """No augmentation by default; override in a subclass (applied when ``aug_check``)."""
-        return tio.Compose([])
+    def get_augmentation_transform(self) -> tio.Compose:
+        """Random flip of ``flip_axes`` with probability ``flip_prob``, shared by all channels."""
+        if self.flip_prob <= 0:
+            return tio.Compose([])
+        return tio.Compose([tio.RandomFlip(axes=self.flip_axes, flip_probability=self.flip_prob)])
 
     def _partition_subjects(self, patients: list[str]) -> Partition:
-        """Split ``patients`` (sorted names) into train and validation sets."""
+        """Split the sorted patient names into train and validation sets."""
         raise NotImplementedError
 
     def log_channel_scales(self):
@@ -232,60 +142,45 @@ class BrainDataModule(L.LightningDataModule):
         )
         self.metrics = self.metrics.assign(intensity_scale=scales)
 
-    def log_age_stats(self, mean: float | None = None, std: float | None = None) -> tuple[float, float]:
-        """Record the age standardisation as ``age_mean`` / ``age_std`` (years) on ``self.metrics``.
-
-        Values not given (``None``) are computed on the train patients (population std) and
-        printed; the ``source`` attribute says which. Needs ``setup`` to have run.
-        Returns ``(mean, std)``.
-        """
-        train_ages = self.metrics.age.values[self.metrics.split.values == "train"]
-        computed = {"mean": float(np.mean(train_ages)), "std": float(np.std(train_ages))}
-        if mean is None or std is None:
-            print(f"age on {len(train_ages)} train patients: mean={computed['mean']:.3f}, std={computed['std']:.3f}")
-        values = {
-            "mean": computed["mean"] if mean is None else float(mean),
-            "std": computed["std"] if std is None else float(std),
-        }
-        self.metrics = self.metrics.assign(
-            age_mean=((), values["mean"], {"units": "years", "source": "train set" if mean is None else "config"}),
-            age_std=((), values["std"], {"units": "years", "source": "train set" if std is None else "config"}),
-        )
-        return values["mean"], values["std"]
+    def log_age_scale(self, scale: float | None = None) -> float:
+        """Record ``age_scale`` on ``self.metrics``; ``None``: the ``scale_percentile`` of the train ages, like the images."""
+        if scale is None:
+            train_ages = self.metrics.age.values[self.metrics.split.values == "train"]
+            scale = float(np.percentile(train_ages, self.scale_percentile))
+            print(f"age scale on {len(train_ages)} train patients: {scale:.3f} (percentile {self.scale_percentile})")
+            source = "train set"
+        else:
+            scale, source = float(scale), "config"
+        attrs = {"units": "years", "source": source, "percentile": self.scale_percentile}
+        self.metrics = self.metrics.drop_vars(["age_mean", "age_std"], errors="ignore")  # old metrics files
+        self.metrics = self.metrics.assign(age_scale=((), scale, attrs))
+        return scale
 
     def log_preprocessing(self):
-        """Record what is needed to reproduce the preprocessing as attributes of ``self.metrics``."""
+        """Record the settings needed to reproduce the preprocessing as attributes of ``self.metrics``."""
         attrs = {
             "seed": self.seed,
             "resol": self.resol,
             "scale_percentile": self.scale_percentile,
             "channels": json.dumps(self.channels),
         }
-        if self.crop is not None:  # tio.Crop order [x_ini, x_fin, y_ini, y_fin, z_ini, z_fin]
+        if self.crop is not None:
             attrs["crop"] = list(self.crop)
         self.metrics.attrs.update(attrs)
 
     def save_metrics(self, path) -> Path:
-        """Save ``self.metrics`` (the xarray) with ``torch.save``; see ``restore_metrics``."""
+        """Save ``self.metrics`` with ``torch.save``."""
         path = Path(path)
         torch.save(self.metrics, path)
         return path
 
     def restore_metrics(self, metrics: "xr.Dataset | str | Path"):
-        """Read everything from a metrics file (``metrics.pt`` of ``save_metrics``) instead of computing it.
-
-        Call before ``setup``. The saved ``split`` tags give the train/val partition, the saved
-        ``intensity_scale`` replaces the (slow) pass over the train volumes, and the saved
-        dataset (including ``age_mean`` / ``age_std``) becomes ``self.metrics``, so the data is
-        preprocessed exactly as when the file was made. The channels must match; see
-        ``preprocessing_from_metrics`` for the other settings.
-        """
+        """Take the split, channel scales and age scale from a saved metrics file instead of computing them (call before ``setup``)."""
         if not isinstance(metrics, xr.Dataset):
-            metrics = torch.load(metrics, weights_only=False)  # our own file: a pickled xarray
+            metrics = torch.load(metrics, weights_only=False)
         if set(metrics.channel.values) != set(self.channels):
             raise ValueError(f"saved channels {list(metrics.channel.values)} != configured {list(self.channels)}")
-        patients = metrics.patient.values
-        split = metrics.split.values
+        patients, split = metrics.patient.values, metrics.split.values
         self._restored_partition = Partition(
             train=sorted(str(p) for p in patients[split == "train"]),
             val=sorted(str(p) for p in patients[split == "val"]),
@@ -308,12 +203,9 @@ class BrainDataModule(L.LightningDataModule):
             self.metrics.attrs["fold"] = partition.fold
 
     def setup(self, stage=None):
-        """
-        Set up the datasets and data loaders (called by the ``Trainer``; safe to call again).
-        """
+        """Split the patients, fit the channel scales on the train set and build the datasets (idempotent)."""
         if self.subjects is None:
             self.prepare_dataset()
-        # Split patients into training and validation sets
         partition = self._restored_partition or self._partition_subjects(sorted(self.patients))
         missing = sorted(set(partition.train + partition.val) - set(self.patients))
         if missing:
@@ -323,37 +215,23 @@ class BrainDataModule(L.LightningDataModule):
         train_subjects = [by_name[p] for p in partition.train]
         val_subjects = [by_name[p] for p in partition.val]
 
-        # Channel scales are fit on the train subjects only (no validation leakage); they are
-        # recomputed when the partition changes (e.g. another k-fold ``fold``), else reused.
+        # train subjects only (no leakage); refit only when the partition changes, e.g. another k-fold fold
         if self.channel_scales is None or self._scales_train != partition.train:
             self.channel_scales = self.compute_channel_scales(train_subjects)
             self._scales_train = list(partition.train)
         self.log_channel_scales()
-        if self._restored_partition is None:  # a restored file keeps the attributes it was made with
+        if self._restored_partition is None:
             self.log_preprocessing()
 
-        # Get preprocessing and augmentation transforms
         self.preprocess = self.get_preprocessing_transform()
         self.augment = self.get_augmentation_transform()
-
-        # Combine preprocessing and augmentation if aug_check is True
-        if self.aug_check:
-            self.transform = tio.Compose([self.preprocess, self.augment])
-        else:
-            self.transform = self.preprocess
-
-        # Whole-volume datasets (no patch sampling): each item is a full subject
-        self.train_set = tio.SubjectsDataset(train_subjects, transform=self.transform)
-        self.val_set = tio.SubjectsDataset(val_subjects, transform=self.transform)
+        self.train_set = tio.SubjectsDataset(train_subjects, transform=tio.Compose([self.preprocess, self.augment]))
+        self.val_set = tio.SubjectsDataset(val_subjects, transform=self.preprocess)
         self.print_input_shape()
 
     def print_input_shape(self) -> tuple[int, ...]:
-        """Print (once) the shape and voxel size of a volume after crop -> resample -> scale.
-
-        Loads and preprocesses the first train subject (the dataset returns a copy, so nothing stays
-        in memory); every channel has this shape. Returns the spatial shape ``(X, Y, Z)``.
-        """
-        image = self.train_set[0][next(iter(self.channels))]  # indexing applies the transform
+        """Print (once) and return the spatial shape of a preprocessed volume."""
+        image = self.train_set[0][next(iter(self.channels))]
         shape = tuple(int(n) for n in image.spatial_shape)
         if not self._shape_printed:
             spacing = tuple(round(float(v), 3) for v in image.spacing)
@@ -364,34 +242,24 @@ class BrainDataModule(L.LightningDataModule):
             self._shape_printed = True
         return shape
 
-    def train_dataloader(self):
-        """Training loader: whole volumes, shuffled. Needs all volumes to share one shape."""
+    def _loader(self, dataset: tio.SubjectsDataset, shuffle: bool = False, drop_last: bool = False) -> SubjectsLoader:
         return SubjectsLoader(
-            self.train_set,
-            batch_size=self.batch_size,
-            shuffle=True,
-            num_workers=self.num_workers,
-            drop_last=self.drop_last,
+            dataset, batch_size=self.batch_size, shuffle=shuffle, num_workers=self.num_workers, drop_last=drop_last
         )
 
-    def eval_dataloader(self, split: str):
-        """Loader over the ``"train"`` or ``"val"`` subjects: whole volumes, fixed order."""
-        dataset = {"train": self.train_set, "val": self.val_set}[split]
-        return SubjectsLoader(dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers)
+    def train_dataloader(self):
+        return self._loader(self.train_set, shuffle=True, drop_last=self.drop_last)
 
     def val_dataloader(self):
-        """Validation loader: whole volumes, fixed order."""
-        return SubjectsLoader(
-            self.val_set,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            drop_last=False,
-        )
+        return self._loader(self.val_set)
+
+    def eval_dataloader(self, split: str):
+        """Unshuffled loader over the ``"train"`` or ``"val"`` subjects."""
+        return self._loader({"train": self.train_set, "val": self.val_set}[split])
 
 
 class RandomBrainDataModule(BrainDataModule):
-    """Random, seeded train/val split: ``1 - train_val_ratio`` of the patients are validation."""
+    """Seeded random split: ``1 - train_val_ratio`` of the patients are validation."""
 
     def __init__(self, train_val_ratio: float, **kwargs):
         super().__init__(**kwargs)
@@ -407,10 +275,7 @@ class RandomBrainDataModule(BrainDataModule):
 
 
 class KFoldBrainDataModule(BrainDataModule):
-    """Random, seeded k-fold split: fold ``fold`` is validation, the other folds are train.
-
-    Fold sizes differ by at most one patient.
-    """
+    """Seeded k-fold split: fold ``fold`` of ``n_splits`` is validation (fold sizes differ by at most one)."""
 
     def __init__(self, n_splits: int, fold: int, **kwargs):
         super().__init__(**kwargs)

@@ -1,39 +1,24 @@
-# Train: `uv run brainage name=<run folder name> [overrides]` (default name: trial)
-# Compose: `data` (split + preprocessing), `model` (embedder + head + loss/optimizer/scheduler),
-# `trainer`. Swap an option with e.g. `model/embedder=conv model/loss=huber data=kfold`.
+# Train: `uv run brainage name=<run> [overrides]`, e.g. `model/embedder=conv data=kfold`.
 defaults:
   - data: random # random | kfold
   - model: default
   - trainer: default
   - _self_
 
-# name of the run folder, <runs_dir>/<name>: it holds config.yaml (the resolved config),
-# metrics.pt, checkpoints/ and logs/. Evaluate it later with `brainage-eval name=<name>`.
-name: trial
+name: trial3 # run folder: <runs_dir>/<name>
 runs_dir: runs
-overwrite: false # allow training into a run folder that already has checkpoints
+overwrite: false # allow a run folder that already has checkpoints
+metrics: /home/abdalla-abdelwahed/Projects/brainage/runs/trial/metrics.pt # fixes the split (data.fold ignored); null: new split
+prepare_only: false # stop after saving metrics.pt + config.yaml
+empty_cache_every_n_steps: 0 # 0: off
 
-# A metrics file (e.g. a previous run's metrics.pt) to read everything from instead of computing
-# it: the train/val split tags, the channel intensity scales, age mean/std, and the channels /
-# crop / resol / scale_percentile it was made with (they replace the data config's values).
-# null: process the data now. Either way the result is saved to <run folder>/metrics.pt before
-# training starts.
-metrics: null #/home/abdalla-abdelwahed/Projects/brainage/runs/trial/metrics.pt
-prepare_only: false # only process the data: save metrics.pt + config.yaml and stop
-
-# free cached GPU memory (torch.cuda.empty_cache + gc) after every n-th step of training and
-# validation; 0 disables it. It does not lower the peak memory of a single step.
-empty_cache_every_n_steps: 0
-
-# one seed for the patient split and for seed_everything
-seed: 0
-
-# the input channels, in the order the model concatenates them
-channels: ${data.channels}
+seed: 0 # patient split + seed_everything
+channels: [R1, MT, R2S] # filename tokens (also the batch keys), or a {key: token} mapping
+train_val_ratio: 0.8 # data=random only
 
 hydra:
   run:
     dir: ${runs_dir}/${name}
-  sweep: # e.g. `-m data=kfold data.fold=0,1,2,3,4` -> <runs_dir>/<name>/<fold index>
+  sweep: # -m data=kfold data.fold=0,1,2,3,4 -> <runs_dir>/<name>/<job number>
     dir: ${runs_dir}/${name}
     subdir: ${hydra.job.num}

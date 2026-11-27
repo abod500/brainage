@@ -1,16 +1,16 @@
-# one plain conv encoder per channel, embeddings concatenated
 _target_: brainage.modules.embedder.MultiChannelEmbedder
 channels: ${channels}
-shared: false # true: one encoder (same weights) for all channels
-channel_dropout: 0.0 # train only: probability of zeroing a whole channel (each subject keeps at least one)
+shared: false # one encoder for all channels
+channel_dropout: 0.0
 encoder:
   _target_: brainage.modules.embedder.ConvEncoder
   _partial_: true
   in_channels: 1
-  widths: [8, 16, 32, 64] # channels per stage; stride-2 conv between stages
+  widths: [16, 32, 64, 128]
   blocks_per_stage: 1
-  embed_dim: 64 # per channel
+  embed_dim: 128 # per channel
   norm_num_groups: 8 # must divide every width
   norm_eps: 1e-6
-  activation: SiLU # any torch.nn activation class name
+  activation: SiLU
   dropout: 0.0
+  pooling: avg # avg | max | avgmax

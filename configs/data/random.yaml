@@ -3,6 +3,4 @@ defaults:
   - _self_
 
 _target_: brainage.data.datamodule.RandomBrainDataModule
-
-# 1 - train_val_ratio of the patients are validation
-train_val_ratio: 0.8
+train_val_ratio: ${train_val_ratio}

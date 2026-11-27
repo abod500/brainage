@@ -1,7 +1,7 @@
 [project]
 name = "brainage"
 version = "0.1.0"
-description = "Add your description here"
+description = "Brain-age regression from multi-parameter-mapping MRI"
 readme = "README.md"
 authors = [
     { name = "Abdalla Abdelwahed", email = "abdalla.abdelwahed@epfl.ch" }

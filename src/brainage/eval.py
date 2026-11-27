@@ -1,19 +1,12 @@
-"""Evaluate a trained run: ``python -m brainage.eval name=<run> [overrides]``.
-
-    uv run brainage-eval name=res_all                       # best checkpoint, validation patients
-    uv run brainage-eval name=res_all checkpoint=last split=train data.batch_size=8
-
-The run folder ``<runs_dir>/<name>`` (see ``brainage.train``) gives everything needed: the model
-and data are rebuilt from its ``config.yaml``, and ``metrics.pt`` supplies the exact train/val
-split, the channel intensity scales (no recomputation) and the age mean/std. ``name`` is required.
-
-Writes ``predictions.csv`` (patient, age, pred, error) and ``results.yaml`` (n, mae, rmse, bias,
-pearson r, r2; years) to ``<runs_dir>/<name>/eval_<split>/``.
-"""
+"""Evaluate a trained run (``uv run brainage-eval name=<run> [overrides]``); writes ``<runs_dir>/<name>/eval_<split>``."""
 
 from pathlib import Path
 
 import hydra
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
@@ -42,7 +35,7 @@ def find_checkpoint(run_dir: Path, checkpoint: str) -> Path:
 
 
 def regression_results(age: np.ndarray, pred: np.ndarray) -> dict[str, float]:
-    """Error statistics in years (``bias`` = mean of pred - age)."""
+    """n, MAE, RMSE, bias (mean of pred - age), Pearson r and R² in years."""
     error = pred - age
     ss_res, ss_tot = float((error**2).sum()), float(((age - age.mean()) ** 2).sum())
     return {
@@ -55,14 +48,42 @@ def regression_results(age: np.ndarray, pred: np.ndarray) -> dict[str, float]:
     }
 
 
+def parity_plot(age: np.ndarray, pred: np.ndarray, results: dict[str, float], path: Path, title: str = "") -> None:
+    """Predicted vs. true age with the identity line and the headline metrics."""
+    lo, hi = float(min(age.min(), pred.min())), float(max(age.max(), pred.max()))
+    pad = 0.03 * (hi - lo or 1.0)
+    lims = (lo - pad, hi + pad)
+    fig, ax = plt.subplots(figsize=(5, 5), constrained_layout=True)
+    ax.scatter(age, pred, s=18, alpha=0.7, edgecolors="none")
+    ax.plot(lims, lims, "k--", lw=1)
+    ax.set(xlim=lims, ylim=lims, xlabel="true age (years)", ylabel="predicted age (years)", title=title)
+    ax.set_aspect("equal")
+    ax.grid(alpha=0.3)
+    ax.text(
+        0.96,
+        0.04,
+        f"n = {results['n']}\nMAE = {results['mae']:.2f}\nRMSE = {results['rmse']:.2f}\n"
+        f"bias = {results['bias']:+.2f}\nr = {results['pearson_r']:.3f}\nR² = {results['r2']:.3f}",
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=9,
+        bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.8, "edgecolor": "0.8"},
+    )
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def evaluate(cfg: DictConfig) -> dict[str, float]:
-    """Predict the ``cfg.split`` patients of run ``cfg.name`` and write the results."""
-    run_dir = Path(cfg.runs_dir) / cfg.name
+    """Predict the ``cfg.split`` patients of run ``cfg.name`` with the run's own config, split and scales."""
+    run_dir = Path(cfg.runs_dir) / str(cfg.name)  # str: hydra parses e.g. name=3 as an int
     for required in ("config.yaml", "metrics.pt"):
         if not (run_dir / required).is_file():
             raise FileNotFoundError(f"{run_dir / required} not found: has this run finished training?")
     run_cfg = OmegaConf.load(run_dir / "config.yaml")
     metrics = torch.load(run_dir / "metrics.pt", weights_only=False)
+    if "age_scale" not in metrics:
+        raise ValueError(f"{run_dir} was trained with the old (age - mean) / std target; evaluate it with an older checkout")
 
     data_cfg = run_cfg.data
     for key, value in cfg.data.items():
@@ -72,10 +93,14 @@ def evaluate(cfg: DictConfig) -> dict[str, float]:
     datamodule.restore_metrics(metrics)
     datamodule.setup("fit")
 
-    module = instantiate(run_cfg.model, age_mean=metrics.age_mean.item(), age_std=metrics.age_std.item())
+    module = instantiate(
+        run_cfg.model,
+        age_scale=metrics.age_scale.item(),
+        optimizer=None,  # not needed to predict, and keeps runs saved with since-moved schedulers loadable
+        scheduler=None,
+    )
     checkpoint = find_checkpoint(run_dir, cfg.checkpoint)
-    state = torch.load(checkpoint, map_location="cpu", weights_only=False)["state_dict"]
-    module.load_state_dict(state)
+    module.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=False)["state_dict"])
     print(f"checkpoint {checkpoint}, {cfg.split} split")
 
     trainer = instantiate(cfg.trainer)
@@ -88,11 +113,13 @@ def evaluate(cfg: DictConfig) -> dict[str, float]:
         }
     )
     predictions["error"] = predictions.pred - predictions.age
-    results = regression_results(predictions.age.to_numpy(), predictions.pred.to_numpy())
+    age, pred = predictions.age.to_numpy(), predictions.pred.to_numpy()
+    results = regression_results(age, pred)
 
     out = run_dir / f"eval_{cfg.split}"
     out.mkdir(parents=True, exist_ok=True)
     predictions.to_csv(out / "predictions.csv", index=False)
+    parity_plot(age, pred, results, out / "parity.png", f"{cfg.name} ({cfg.split})")
     OmegaConf.save(OmegaConf.create({"checkpoint": str(checkpoint), "split": cfg.split, **results}), out / "results.yaml")
     print(OmegaConf.to_yaml(OmegaConf.create(results)))
     return results

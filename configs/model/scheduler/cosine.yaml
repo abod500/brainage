@@ -1,4 +1,6 @@
-# model.scheduler: stepped every `interval`; T_max follows the trainer's max_epochs
-_target_: torch.optim.lr_scheduler.CosineAnnealingLR
+_target_: brainage.utils.schedulers.warmup_cosine
 _partial_: true
 T_max: ${trainer.max_epochs}
+warmup_epochs: 10
+warmup_start_factor: 0.01
+eta_min: 0.0

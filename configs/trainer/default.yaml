@@ -1,35 +1,31 @@
-# kwargs of lightning.Trainer; logs/ and checkpoints/ go to the run folder <runs_dir>/<name>.
-# `logger` comes from the group trainer/logger: csv | lit | csv_lit (LitLogger needs a lightning.ai login).
 defaults:
-  - logger: csv
+  - logger: csv # csv | lit | csv_lit
   - _self_
 
 _target_: lightning.Trainer
-max_epochs: 10
+max_epochs: 100
 accelerator: auto
 devices: 1
-precision: 32-true # 16-mixed (any GPU) or bf16-mixed (Ampere+) roughly halve the activation memory
+precision: 32-true # 16-mixed / bf16-mixed roughly halve activation memory
 log_every_n_steps: 10
-gradient_clip_val: null # e.g. 1.0
+gradient_clip_val: null
 accumulate_grad_batches: 1
 default_root_dir: ${hydra:runtime.output_dir}
 
 callbacks:
-  - _target_: lightning.pytorch.callbacks.ModelCheckpoint # lowest val/mae so far
+  - _target_: lightning.pytorch.callbacks.ModelCheckpoint
     dirpath: ${hydra:runtime.output_dir}/checkpoints
     monitor: val/mae
     mode: min
     save_top_k: 1
     filename: best-epoch{epoch}
     auto_insert_metric_name: false
-  # last.ckpt: the weights after the final epoch. (save_last on the callback above would only
-  # refresh it when val/mae improves, so it is a separate, unmonitored callback.)
+  # separate unmonitored callback: save_last above would only refresh last.ckpt when val/mae improves
   - _target_: lightning.pytorch.callbacks.ModelCheckpoint
     dirpath: ${hydra:runtime.output_dir}/checkpoints
     filename: last
     save_top_k: 1
   - _target_: lightning.pytorch.callbacks.LearningRateMonitor
     logging_interval: epoch
-  # torch.cuda.empty_cache() + gc after every n-th step (0: off); see train.yaml
-  - _target_: brainage.callbacks.EmptyCache
+  - _target_: brainage.utils.callbacks.EmptyCache
     every_n_steps: ${empty_cache_every_n_steps}

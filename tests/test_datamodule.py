@@ -9,40 +9,10 @@ import torchio as tio
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from brainage.data.datamodule import (
-    ChannelScale,
-    BrainDataModule,
-    KFoldBrainDataModule,
-    RandomBrainDataModule,
-)
-
-SHAPE = (12, 14, 10)  # deliberately not a multiple of anything patch-like
-N_PATIENTS = 10
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-SUFFIX = {"r1": "R1", "mt": "MT", "r2s": "R2S"}
-CHANNELS = tuple(SUFFIX)
-
-
-@pytest.fixture(scope="module")
-def data_dir(tmp_path_factory) -> Path:
-    """``labels.csv`` plus ``images/<patient>_<R1|MT|R2S>.nii.gz`` with a zero background."""
-    root = tmp_path_factory.mktemp("mpm")
-    (root / "images").mkdir()
-    rng = np.random.default_rng(0)
-    rows = ["patient,age"]
-    for i in range(N_PATIENTS):
-        name = f"SUBJ_{i:02d}"
-        rows.append(f"{name},{20 + 5 * i}")
-        brain = np.zeros(SHAPE, dtype=np.float32)
-        brain[2:-2, 2:-2, 2:-2] = 1
-        for ch, suffix in SUFFIX.items():
-            scale = {"r1": 1000.0, "mt": 2.0, "r2s": 0.1}[ch]
-            vol = brain * rng.uniform(0.1, 1.0, SHAPE).astype(np.float32) * scale
-            tio.ScalarImage(tensor=torch.from_numpy(vol)[None]).save(
-                root / "images" / f"{name}_{suffix}.nii.gz"
-            )
-    (root / "labels.csv").write_text("\n".join(rows) + "\n")
-    return root
+from brainage import CONFIG_DIR
+from brainage.data.datamodule import BrainDataModule, KFoldBrainDataModule, RandomBrainDataModule
+from brainage.data.transforms import ChannelScale, RoundedResample
+from conftest import CHANNELS, N_PATIENTS, SHAPE, SUFFIX
 
 
 def kwargs(data_dir: Path, **extra) -> dict:
@@ -55,8 +25,6 @@ def kwargs(data_dir: Path, **extra) -> dict:
         channels=SUFFIX,
         resol=1.0,
         drop_last=False,
-        aug_check=False,
-        aug_scale=0.3,
         preload=False,
     ) | extra
 
@@ -189,6 +157,14 @@ def test_kfold_partitions_validate_each_patient_once(data_dir):
     assert sorted(len(p.val) for p in parts) == [3, 3, 4]
 
 
+def test_split_settings_come_from_train_yaml(data_dir):
+    with initialize_config_dir(str(CONFIG_DIR), version_base=None):
+        cfg = compose("train", overrides=["seed=7", "train_val_ratio=0.5", "channels=[R1,MT]"])
+    dm = instantiate(cfg.data)
+    assert (dm.seed, dm.train_val_ratio, list(dm.channels)) == (7, 0.5, ["R1", "MT"])
+    assert list(cfg.model.channels) == list(cfg.model.embedder.channels) == ["R1", "MT"]
+
+
 def test_kfold_rejects_bad_fold(data_dir):
     with pytest.raises(ValueError):
         kfold_dm(data_dir, fold=5, n_splits=5)
@@ -256,7 +232,7 @@ def test_no_crop_by_default(data_dir):
     dm = random_dm(data_dir)
     dm.setup("fit")
     assert dm.crop is None
-    assert [type(t) for t in dm.preprocess.transforms] == [tio.Resample, ChannelScale]  # no Crop
+    assert [type(t) for t in dm.preprocess.transforms] == [RoundedResample, ChannelScale]  # no Crop
 
 
 def test_unknown_config_keys_are_rejected(data_dir):
@@ -278,14 +254,12 @@ def test_channels_can_be_a_list_of_tokens_or_a_key_to_token_mapping(data_dir):
     assert as_map.channel_scales["t1_like"] == pytest.approx(as_list.channel_scales["R1"], rel=1e-6)
 
 
-
-
 def test_resample_comes_after_the_crop_and_does_not_change_the_scales(data_dir):
     crop = [1, 1, 2, 0, 0, 2]  # (12, 14, 10) -> (10, 12, 8)
     plain, small = random_dm(data_dir, crop=crop, resol=1.0), random_dm(data_dir, crop=crop, resol=2.0)
     plain.setup("fit")
     small.setup("fit")
-    assert [type(t) for t in small.preprocess.transforms] == [tio.Crop, tio.Resample, ChannelScale]
+    assert [type(t) for t in small.preprocess.transforms] == [tio.Crop, RoundedResample, ChannelScale]
     full = next(iter(plain.train_dataloader()))["r1"]["data"]
     half = next(iter(small.train_dataloader()))["r1"]["data"]
     assert full.shape[2:] == (10, 12, 8) and half.shape[2:] == (5, 6, 4)  # crop, then 2 mm voxels
@@ -318,3 +292,56 @@ def test_shape_after_resampling_is_printed_once(data_dir, capsys):
     assert "resample to 2.0 mm" in out and "shape (5, 6, 4)" in out and "x 3 channels" in out
     assert dm.print_input_shape() == (5, 6, 4)  # also returned, without printing again
     assert capsys.readouterr().out == ""
+
+
+def test_flip_is_off_by_default(data_dir):
+    dm = random_dm(data_dir)
+    dm.setup("fit")
+    assert len(dm.augment.transforms) == 0
+    a, b = dm.train_set[0]["r1"].data, dm.train_set[0]["r1"].data
+    torch.testing.assert_close(a, b)
+
+
+def test_flip_changes_training_volumes_only(data_dir):
+    plain = random_dm(data_dir)
+    flipped = random_dm(data_dir, flip_prob=1.0, flip_axes=[2])
+    for dm in (plain, flipped):
+        dm.setup("fit")
+    assert [type(t) for t in flipped.augment.transforms] == [tio.RandomFlip]
+    for ch in CHANNELS:  # every channel is flipped along axis 2 (probability 1)
+        torch.testing.assert_close(
+            flipped.train_set[0][ch].data, plain.train_set[0][ch].data.flip(3)  # dim 3 = spatial axis 2
+        )
+        torch.testing.assert_close(flipped.val_set[0][ch].data, plain.val_set[0][ch].data)  # val untouched
+
+
+def test_flip_is_random_and_shared_by_the_channels(data_dir):
+    dm, base = random_dm(data_dir, flip_prob=0.5, flip_axes=[0, 1, 2]), random_dm(data_dir)
+    dm.setup("fit")
+    base.setup("fit")
+    ref = base.train_set[0]
+    patterns = set()
+    for _ in range(40):
+        item = dm.train_set[0]
+        per_channel = {
+            tuple(torch.equal(item[ch].data, ref[ch].data.flip(d)) for d in (1, 2, 3)) for ch in CHANNELS
+        }
+        assert len(per_channel) == 1  # one decision for all channels
+        patterns |= per_channel
+    assert len(patterns) > 1  # different flips occur
+
+
+def test_resampling_gives_subjects_with_float_noise_in_the_voxel_size_the_same_shape():
+    """A header voxel size of 0.9999999999999999 must not cost a voxel (tio.Resample floors)."""
+
+    def image(spacing):
+        affine = np.diag([*spacing, 1.0])
+        return tio.Subject(r1=tio.ScalarImage(tensor=torch.rand(1, 20, 16, 12), affine=affine))
+
+    shapes = set()
+    for spacing in [(1.0, 1.0, 1.0), (1.0, 0.9999999999999999, 0.9999999999999999), (1.0, 1.0000000000000002, 1.0)]:
+        out = tio.Compose([RoundedResample(2.0, antialias=True)])(image(spacing))
+        shapes.add(tuple(out["r1"].shape))
+        assert out["r1"].spacing == pytest.approx((2.0, 2.0, 2.0))
+    assert shapes == {(1, 10, 8, 6)}
+    assert tuple(tio.Resample(2.0)(image((1.0, 0.9999999999999999, 1.0)))["r1"].shape) != (1, 10, 8, 6)  # the problem

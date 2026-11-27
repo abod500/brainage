@@ -7,16 +7,9 @@ from lightning.pytorch.callbacks import Callback
 
 
 class EmptyCache(Callback):
-    """Free cached GPU memory (and run the garbage collector) during training, validation and prediction.
+    """Run ``gc.collect()`` + ``torch.cuda.empty_cache()`` every n-th batch (0: off).
 
-    ``torch.cuda.empty_cache()`` hands memory that PyTorch has cached but is not using back to the
-    driver. It cannot lower the peak *inside* a step (the activations of one forward/backward), so it
-    does not help when a single step is too big; it helps against fragmentation and cache build-up
-    between steps, and frees memory for other processes. Each call costs a little time.
-
-    Args:
-        every_n_steps: clear after every n-th batch of each loop (1: after each step); 0 disables it.
-        gc: also run ``gc.collect()`` first, so dead tensors are released before the cache is emptied.
+    Fights fragmentation between steps; it cannot lower the peak memory of a single step.
     """
 
     def __init__(self, every_n_steps: int = 0, gc: bool = True):
@@ -24,6 +17,7 @@ class EmptyCache(Callback):
         self.gc = gc
 
     def clear(self) -> None:
+        """Collect garbage (if ``gc``) and hand PyTorch's cached GPU memory back to the driver."""
         if self.gc:
             gc.collect()
         if torch.cuda.is_available():

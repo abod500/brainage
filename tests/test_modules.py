@@ -1,7 +1,5 @@
 """Tests for the embedders, the model and the LightningModule (tiny random volumes)."""
 
-from pathlib import Path
-
 import lightning as L
 import pytest
 import torch
@@ -9,12 +7,13 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from torch.utils.data import DataLoader, Dataset
 
-from brainage.modules.embedder import ConvEncoder, MultiChannelEmbedder, ResBlock, ResEncoder
-
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-CHANNELS = ["R1", "MT", "R2S"]  # data.channels of the default config
+from brainage import CONFIG_DIR
+from brainage.modules.blocks import GlobalPool3d, ResBlock
+from brainage.modules.embedder import ConvEncoder, MultiChannelEmbedder, ResEncoder, SpatialFusionEmbedder
+from brainage.utils.callbacks import EmptyCache
+CHANNELS = ["R1", "MT", "R2S"]  # channels of the default config
 SPATIAL = (16, 16, 16)
-TINY = ["model.age_mean=62.0", "model.age_std=10.0", "model.embedder.encoder.widths=[8,16]", "model.embedder.encoder.embed_dim=12"]
+TINY = ["model.age_scale=80.0", "model.embedder.encoder.widths=[8,16]", "model.embedder.encoder.embed_dim=12"]
 
 
 def cfg_for(*overrides):
@@ -83,7 +82,7 @@ def test_config_overrides_reach_the_components():
     )
     module = instantiate(cfg.model)
     opt = module.configure_optimizers()["optimizer"]
-    assert opt.param_groups[0]["lr"] == 0.5
+    assert opt.param_groups[0]["initial_lr"] == 0.5  # base lr (the warmup starts below it)
     assert [l.out_features for l in module.head.layers if isinstance(l, torch.nn.Linear)] == [7, 1]
     assert len(module.embedder.encoders) == 1
 
@@ -132,8 +131,8 @@ def test_scheduler_group_none_gives_constant_lr():
 
 
 def test_channels_come_from_one_place():
-    cfg = cfg_for(*TINY, "data.channels=[T1,T2]")
-    assert list(cfg.channels) == list(cfg.model.channels) == list(cfg.model.embedder.channels) == ["T1", "T2"]
+    cfg = cfg_for(*TINY, "channels=[T1,T2]")
+    assert list(cfg.channels) == list(cfg.data.channels) == list(cfg.model.channels) == list(cfg.model.embedder.channels) == ["T1", "T2"]
     assert instantiate(cfg.model).embedder.out_features == 2 * 12
 
 
@@ -181,8 +180,6 @@ def test_channel_dropout_is_configurable_and_validated():
 
 @pytest.mark.parametrize("every, expected_train", [(0, 0), (1, 2), (2, 1)])
 def test_empty_cache_callback_cadence(monkeypatch, tmp_path, every, expected_train):
-    from brainage.callbacks import EmptyCache
-
     calls = []
     monkeypatch.setattr(EmptyCache, "clear", lambda self: calls.append("clear"))
     module = instantiate(cfg_for(*TINY).model)
@@ -202,8 +199,6 @@ def test_empty_cache_callback_cadence(monkeypatch, tmp_path, every, expected_tra
 
 
 def test_empty_cache_really_frees_when_cuda_exists(monkeypatch):
-    from brainage.callbacks import EmptyCache
-
     freed = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: freed.append(1))
@@ -219,3 +214,130 @@ def test_empty_cache_is_off_by_default_and_follows_the_top_level_option():
     assert off.empty_cache_every_n_steps == 0 and off.trainer.callbacks[-1].every_n_steps == 0
     on = cfg_for(*TINY, "empty_cache_every_n_steps=1")
     assert on.trainer.callbacks[-1].every_n_steps == 1 and on.trainer.callbacks[-1]._target_.endswith("EmptyCache")
+
+
+FUSION = [
+    "model/embedder=fusion",
+    "model.age_scale=80.0",
+    "model.embedder.encoder.widths=[8,16]",
+    "model.embedder.embed_dim=12",
+]
+
+
+def _fusion(mode="concat", **kwargs):
+    return SpatialFusionEmbedder(
+        CHANNELS,
+        lambda **kw: ResEncoder(widths=[8, 16], norm_num_groups=4, **kw),
+        mode=mode,
+        embed_dim=10,
+        norm_num_groups=4,
+        **kwargs,
+    )
+
+
+def test_unpooled_encoder_returns_the_feature_map_and_keeps_pooled_keys():
+    enc = ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4, pooled=False)
+    assert enc(torch.randn(2, 1, 16, 16, 16)).shape == (2, 16, 8, 8, 8) and enc.out_channels == 16
+    pooled = ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4)
+    assert set(enc.state_dict()) < set(pooled.state_dict())  # same layer indices: old checkpoints load
+
+
+@pytest.mark.parametrize("mode", ["concat", "gate"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_spatial_fusion_embedder_gives_one_vector(mode, shared):
+    emb = _fusion(mode, shared=shared, fusion_width=12)
+    out = emb({m: torch.randn(2, 1, *SPATIAL) for m in CHANNELS})
+    assert out.shape == (2, 10) and emb.out_features == 10
+    assert len(emb.encoders) == (1 if shared else 3)
+    out.sum().backward()  # no unused parameters: every one gets a gradient
+    assert all(p.grad is not None for p in emb.parameters())
+
+
+def test_spatial_fusion_sees_the_channels_jointly():
+    """Fusion happens before pooling, so the output depends on which voxels line up across channels."""
+    emb = _fusion("concat").eval()
+    x = {m: torch.randn(1, 1, *SPATIAL) for m in CHANNELS}
+    flipped = dict(x, MT=x["MT"].flip(2))  # same intensities, different spatial alignment with R1
+    assert not torch.allclose(emb(x), emb(flipped), atol=1e-4)
+
+
+def test_gate_weights_sum_to_one():
+    emb = _fusion("gate").eval()
+    maps = torch.randn(2, 3 * 16, 4, 4, 4)
+    assert torch.allclose(torch.softmax(emb.gate(maps), dim=1).sum(1), torch.ones(2, 4, 4, 4), atol=1e-5)
+
+
+def test_spatial_fusion_rejects_unknown_mode():
+    with pytest.raises(ValueError, match="mode"):
+        _fusion("sum")
+
+
+def test_spatial_fusion_channel_dropout_only_in_training():
+    emb = _fusion(channel_dropout=0.5)
+    mask = torch.tensor([[True, False, False], [False, True, True]])
+    emb.dropped_channels = lambda n, device=None: mask
+    x = {c: torch.randn(2, 1, *SPATIAL) for c in CHANNELS}
+    masked = {c: x[c] * (~mask[:, i]).float().view(-1, 1, 1, 1, 1) for i, c in enumerate(CHANNELS)}
+    emb.eval()
+    plain = emb(x)
+    emb.train()
+    assert torch.allclose(emb(x), emb.eval()(masked), atol=1e-5)
+    assert not torch.allclose(emb.train()(x), plain, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["concat", "gate"])
+def test_fusion_config_builds_and_fits(mode, tmp_path):
+    cfg = cfg_for(*FUSION, f"model.embedder.mode={mode}", "model.scheduler.T_max=1")
+    module = instantiate(cfg.model)
+    assert type(module.embedder) is SpatialFusionEmbedder
+    assert module.embedder.out_features == 12 == module.head.layers[0].in_features
+    loader = DataLoader(FakeBatches(), batch_size=3)
+    trainer = L.Trainer(
+        max_epochs=1, accelerator="cpu", logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, default_root_dir=tmp_path,
+    )
+    trainer.fit(module, loader, loader)
+    assert trainer.callback_metrics["val/mae"] > 0
+
+
+def test_warmup_cosine_ramps_then_decays():
+    param = torch.nn.Parameter(torch.zeros(1))
+    opt = torch.optim.SGD([param], lr=1.0)
+    sched = instantiate(cfg_for(*TINY, "model.scheduler.T_max=10", "model.scheduler.warmup_epochs=3").model.scheduler)(opt)
+    lrs = []
+    for _ in range(10):
+        lrs.append(opt.param_groups[0]["lr"])
+        opt.step()
+        sched.step()
+    assert lrs[0] == pytest.approx(0.01)
+    assert lrs[0] < lrs[1] < lrs[2] < lrs[3] == pytest.approx(1.0)  # ramp up, peak at the base lr
+    assert all(a > b for a, b in zip(lrs[3:], lrs[4:]))  # then cosine decay
+
+
+def test_warmup_cosine_zero_warmup_is_plain_cosine_and_short_runs_cap_warmup():
+    param = torch.nn.Parameter(torch.zeros(1))
+    opt = torch.optim.SGD([param], lr=1.0)
+    plain = instantiate(cfg_for(*TINY, "model.scheduler.warmup_epochs=0").model.scheduler)(opt)
+    assert isinstance(plain, torch.optim.lr_scheduler.CosineAnnealingLR) and opt.param_groups[0]["lr"] == 1.0
+    opt = torch.optim.SGD([param], lr=1.0)
+    instantiate(cfg_for(*TINY, "model.scheduler.T_max=1").model.scheduler)(opt)  # default warmup 5 > T_max
+
+
+@pytest.mark.parametrize("pooling", ["avg", "max", "avgmax"])
+def test_pooling_option_reaches_encoder_and_fusion(pooling):
+    x = torch.randn(2, 1, 8, 8, 8)
+    enc = ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4, pooling=pooling)
+    assert enc(x).shape == (2, 10)
+    cfg = cfg_for(*FUSION, f"model.embedder.pooling={pooling}")
+    emb = instantiate(cfg.model.embedder)
+    assert emb.tail[-1].in_features == emb.tail[0].num_channels * (2 if pooling == "avgmax" else 1)
+    assert emb.tail[2].mode == pooling
+
+
+def test_global_pool_values_and_validation():
+    x = torch.arange(16.0).view(1, 2, 2, 2, 2)
+    assert torch.equal(GlobalPool3d("max")(x).flatten(), torch.tensor([7.0, 15.0]))
+    assert torch.equal(GlobalPool3d("avg")(x).flatten(), torch.tensor([3.5, 11.5]))
+    assert torch.equal(GlobalPool3d("avgmax")(x).flatten(), torch.tensor([3.5, 11.5, 7.0, 15.0]))
+    with pytest.raises(ValueError):
+        GlobalPool3d("median")

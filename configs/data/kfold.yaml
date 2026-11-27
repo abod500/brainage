@@ -3,7 +3,5 @@ defaults:
   - _self_
 
 _target_: brainage.data.datamodule.KFoldBrainDataModule
-
-# fold `fold` of `n_splits` is validation
 n_splits: 5
-fold: 0
+fold: 0 # validation fold

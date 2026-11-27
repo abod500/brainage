@@ -1,16 +1,9 @@
-"""Plot normalized samples from a datamodule's dataloader.
+"""Plot a preprocessed batch (mid axial slices) and each channel's normalized foreground histogram.
 
-    uv run python scripts/visualize_batch.py data=random data.batch_size=4 --out batch.png
-    uv run python scripts/visualize_batch.py data=kfold data.fold=1 --split val
-
-Everything that is not ``--out`` / ``--split`` is passed to Hydra as config overrides.
-One row per subject in the batch (mid axial slice of every channel, shown on the same
-0..1 grey scale), plus a bottom row with the normalized foreground intensity histogram
-of each channel; the dashed line marks 1.0, i.e. the train-set percentile.
+    uv run python scripts/visualize_batch.py --out batch.png --split train [hydra overrides]
 """
 
 import argparse
-from pathlib import Path
 
 import matplotlib
 
@@ -20,8 +13,8 @@ import numpy as np
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
+from brainage import CONFIG_DIR
 
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 INK, MUTED, BAR = "#1f2328", "#6b7280", "#3b6ea5"
 
 
