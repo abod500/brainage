@@ -57,7 +57,7 @@ class BrainAgeModule(L.LightningModule):
     def training_step(self, batch, batch_idx):
         loss, years, age = self._shared_step(batch)
         self.train_mae(years, age)
-        self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=len(age))
+        self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=len(age), sync_dist=True)
         self.log("train/mae", self.train_mae, prog_bar=True, on_step=False, on_epoch=True)
         return loss
 
@@ -65,7 +65,7 @@ class BrainAgeModule(L.LightningModule):
         loss, years, age = self._shared_step(batch)
         self.val_mae(years, age)
         self.val_rmse(years, age)
-        self.log("val/loss", loss, prog_bar=True, on_epoch=True, batch_size=len(age))
+        self.log("val/loss", loss, prog_bar=True, on_epoch=True, batch_size=len(age), sync_dist=True)
         self.log("val/mae", self.val_mae, prog_bar=True, on_step=False, on_epoch=True)
         self.log("val/rmse", self.val_rmse, on_step=False, on_epoch=True)
 

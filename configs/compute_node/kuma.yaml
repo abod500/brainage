@@ -8,7 +8,7 @@ matmul_precision: high # L40S Tensor Cores (TF32)
 
 trainer:
   accelerator: gpu
-  devices: 1
+  devices: ${hydra:launcher.gpus_per_node} # several GPUs -> DDP, one SLURM task per GPU
 
 data:
   data_dir: /work/cs-433/abdelwah/brainage/data
@@ -21,10 +21,10 @@ hydra:
     qos: academic # max 4 GPUs per user, 3 days per job
     partition: l40s # 8 L40S (48 GB) per node; h100 refuses the academic QoS
     nodes: 1
-    tasks_per_node: 1
-    gpus_per_node: 1
-    cpus_per_task: 8
-    mem_gb: 40 # partition cap: 5.9 GB per CPU
+    gpus_per_node: 1 # >1: multi-GPU DDP (QoS max 4); raise mem_gb with it
+    tasks_per_node: ${.gpus_per_node} # Lightning on SLURM wants one task per GPU
+    cpus_per_task: 8 # per task, i.e. per GPU
+    mem_gb: 40 # per node, shared by all tasks; partition cap: 5.9 GB per CPU
     timeout_min: 2880
     name: ${name}
     array_parallelism: 4 # the QoS GPU limit

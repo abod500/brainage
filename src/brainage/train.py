@@ -9,6 +9,7 @@ import xarray as xr
 from hydra.core.hydra_config import HydraConfig
 from hydra.utils import instantiate
 from lightning.pytorch.loggers import WandbLogger
+from lightning.pytorch.utilities import rank_zero_only
 from omegaconf import DictConfig, OmegaConf
 
 from brainage import CONFIG_DIR
@@ -45,9 +46,31 @@ def prepare_data(cfg: DictConfig, out: Path) -> BrainDataModule:
         age_scale = datamodule.log_age_scale(cfg.model.age_scale)
     cfg.model.age_scale = age_scale
 
-    datamodule.save_metrics(out / "metrics.pt")
-    OmegaConf.save(OmegaConf.masked_copy(cfg, [k for k in cfg if k != "hydra"]), out / "config.yaml", resolve=True)
+    if rank_zero_only.rank == 0:  # on several GPUs every process prepares the same data; one writes the files
+        datamodule.save_metrics(out / "metrics.pt")
+        OmegaConf.save(OmegaConf.masked_copy(cfg, [k for k in cfg if k != "hydra"]), out / "config.yaml", resolve=True)
     return datamodule
+
+
+@rank_zero_only
+def print_summary(trainer: L.Trainer, out: Path) -> None:
+    """Print the run folder, how far training got, the best checkpoint, the last logged metrics and the tracker link."""
+    lines = [
+        f"run folder: {out}",
+        f"status: {trainer.state.status.value}, {trainer.current_epoch} epochs, {trainer.global_step} steps",
+    ]
+    best = trainer.checkpoint_callback  # the first ModelCheckpoint: the one monitoring val/mae
+    if best is not None and best.best_model_path:
+        score = "" if best.best_model_score is None else f" ({best.monitor} = {best.best_model_score.item():.4g})"
+        lines.append(f"best checkpoint: {best.best_model_path}{score}")
+    metrics = {k: v.item() for k, v in sorted(trainer.callback_metrics.items()) if v.numel() == 1}
+    if metrics:
+        lines.append("last logged metrics:")
+        lines += [f"  {k}: {v:.4g}" for k, v in metrics.items()]
+    for logger in trainer.loggers:
+        if isinstance(logger, WandbLogger) and getattr(logger.experiment, "url", None):
+            lines.append(f"wandb: {logger.experiment.url}")
+    print("\n".join(["", "=" * 20 + " summary " + "=" * 20, *lines, "=" * 49]))
 
 
 def train(cfg: DictConfig) -> L.Trainer | None:
@@ -65,7 +88,7 @@ def train(cfg: DictConfig) -> L.Trainer | None:
 
     module = instantiate(cfg.model)
     trainer = instantiate(cfg.trainer)
-    for logger in trainer.loggers:  # upload the config and processed data with the experiment
+    for logger in trainer.loggers if rank_zero_only.rank == 0 else []:  # upload the config and processed data
         if hasattr(logger, "log_file"):  # LitLogger
             for file in ("config.yaml", "metrics.pt"):
                 logger.log_file(str(out / file))
@@ -74,6 +97,7 @@ def train(cfg: DictConfig) -> L.Trainer | None:
             for file in ("config.yaml", "metrics.pt"):
                 logger.experiment.save(str(out / file), base_path=str(out), policy="now")
     trainer.fit(module, datamodule=datamodule)
+    print_summary(trainer, out)
     return trainer
 
 

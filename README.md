@@ -51,6 +51,9 @@ runs/<name>/
 
 Training into a folder that already holds checkpoints fails unless `overwrite=true`.
 
+When training ends (finished, or stopped with Ctrl-C), a summary is printed: the run folder, the status and
+number of epochs, the best checkpoint with its `val/mae`, the last logged metrics and the wandb link.
+
 ### Metrics file
 
 The data is processed first (patient split tags, channel intensity scales (a pass over all train
@@ -238,11 +241,45 @@ Change the resources for one submission through `hydra.launcher`:
 uv run brainage compute_node=kuma name=quick hydra.launcher.timeout_min=240 hydra.launcher.mem_gb=24
 ```
 
+### Multiple GPUs
+
+Set the number of GPUs per job with `hydra.launcher.gpus_per_node` (2 to 4). `kuma.yaml` derives the rest:
+one SLURM task per GPU (`tasks_per_node`) and `trainer.devices`, so Lightning trains with DDP (one process
+per GPU, gradients averaged across them).
+
+```
+uv run brainage compute_node=kuma name=res_4gpu hydra.launcher.gpus_per_node=4 hydra.launcher.mem_gb=160
+uv run brainage compute_node=kuma name=res_2gpu hydra.launcher.gpus_per_node=2 hydra.launcher.mem_gb=80 \
+    model.optimizer.lr=2e-4
+```
+
+- **The batch size is per GPU.** With N GPUs each step sees `N x data.batch_size` volumes and an epoch has
+  N times fewer steps. The LR is not scaled automatically. Raising it about N times (linear scaling) is the
+  usual starting point. The scheduler counts epochs, so warmup and cosine are unchanged.
+- **Resources are per task or per node.** `cpus_per_task` (8, also `data.num_workers`) is per GPU, but
+  `mem_gb` is for the whole node and is shared by all the processes. Scale it with the number of GPUs: one
+  GPU at 40 GB already ran out of host RAM (see below). The partition allows 5.9 GB per CPU, i.e. about
+  47 GB per GPU.
+- **The QoS allows 4 GPUs per user in total.** A 4-GPU job uses all of them, so the jobs of a sweep then
+  run one at a time. 2-GPU jobs run two at a time.
+- **Every process prepares the data itself** (split, and the pass over the train volumes for the channel
+  scales). Only rank 0 writes `metrics.pt` and `config.yaml`, logs to wandb (one run) and prints the
+  summary. Pass `metrics=<file>` to skip the repeated pass.
+- **Validation metrics during training are approximate.** Lightning splits the validation set across the
+  GPUs and repeats a few patients so that every GPU gets the same number. `val/mae`, and so the choice of the
+  best checkpoint, can count those patients twice. For exact numbers, evaluate afterwards with
+  `brainage-eval`, which runs on one GPU.
+- The encoders use GroupNorm, not BatchNorm, so nothing has to be synchronized between the GPUs besides
+  the gradients.
+
+On a machine with several GPUs and no SLURM, `trainer.devices=2` (single runs, not `-m`) makes Lightning
+start one process per GPU itself. This has not been tested in this repo.
+
 ### Monitor and stop
 
 ```
 squeue -u $USER                                         # your jobs: id, state, time, node
-tail -f runs/<name>/.submitit/<job id>/<job id>_0_log.out   # stdout + stderr of a job (progress bar, errors)
+tail -f runs/<name>/.submitit/<job id>/<job id>_0_log.out   # stdout + stderr of a job (progress bar, errors, summary at the end)
 scancel <job id>                                        # stop one job; an array job's id cancels the whole array
 ```
 
