@@ -4,13 +4,15 @@ defaults:
   - model: default
   - trainer: default
   - _self_
+  - compute_node: local # local | kuma (SLURM)
 
 name: trial3 # run folder: <runs_dir>/<name>
 runs_dir: runs
 overwrite: false # allow a run folder that already has checkpoints
-metrics: /home/abdalla-abdelwahed/Projects/brainage/runs/trial/metrics.pt # fixes the split (data.fold ignored); null: new split
+metrics: /work/cs-433/abdelwah/brainage/runs/res_all/0/metrics.pt # fixes the split (data.fold ignored); null: new split
 prepare_only: false # stop after saving metrics.pt + config.yaml
 empty_cache_every_n_steps: 0 # 0: off
+matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor Cores (TF32 / bf16), faster, less precise
 
 seed: 0 # patient split + seed_everything
 channels: [R1, MT, R2S] # filename tokens (also the batch keys), or a {key: token} mapping

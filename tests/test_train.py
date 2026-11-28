@@ -13,7 +13,7 @@ import yaml
 from hydra import compose, initialize_config_dir
 from hydra.core.hydra_config import HydraConfig
 from hydra.utils import instantiate
-from lightning.pytorch.loggers import CSVLogger, LitLogger
+from lightning.pytorch.loggers import CSVLogger, LitLogger, WandbLogger
 
 from brainage import CONFIG_DIR
 from brainage.eval import evaluate, find_checkpoint, regression_results
@@ -286,7 +286,10 @@ def compose_for_loggers(tmp_path, *overrides):
 
 @pytest.mark.parametrize(
     "group, kinds",
-    [("csv", [CSVLogger]), ("lit", [LitLogger]), ("csv_lit", [CSVLogger, LitLogger])],
+    [
+        ("csv", [CSVLogger]), ("lit", [LitLogger]), ("csv_lit", [CSVLogger, LitLogger]),
+        ("wandb", [WandbLogger]), ("csv_wandb", [CSVLogger, WandbLogger]),
+    ],
 )
 def test_logger_group_selects_the_loggers(tmp_path, group, kinds):
     cfg = compose_for_loggers(tmp_path, f"trainer/logger={group}", "name=exp")
@@ -295,6 +298,8 @@ def test_logger_group_selects_the_loggers(tmp_path, group, kinds):
     for lg in loggers:
         if isinstance(lg, LitLogger):
             assert lg.name == "exp" and lg.root_dir == str(tmp_path / "run" / "logs" / "litlogger")
+        elif isinstance(lg, WandbLogger):  # no run is started here
+            assert lg.name == "exp" and Path(lg.save_dir) == tmp_path / "run" / "logs"
         else:
             assert Path(lg.log_dir) == tmp_path / "run" / "logs"  # CSVLogger adds a trailing /
 
@@ -333,3 +338,28 @@ def test_a_metrics_file_sets_the_resol_of_the_run_using_it(data_dir, tmp_path):
     )  # data_overrides says resol=1.0: the file wins
     assert trainer.datamodule.resol == 2.0
     assert yaml.safe_load((tmp_path / "fit" / "config.yaml").read_text())["data"]["resol"] == 2.0
+
+
+@pytest.mark.parametrize("config", ["train", "eval"])
+def test_compute_node_selects_the_launcher(config):
+    with initialize_config_dir(str(CONFIG_DIR), version_base=None):
+        local = compose(config, return_hydra_config=True)
+        kuma = compose(config, overrides=["compute_node=kuma", "name=abc"], return_hydra_config=True)
+    assert local.hydra.launcher._target_.endswith("BasicLauncher") and local.hydra.mode is None
+    assert kuma.hydra.launcher._target_.endswith("SlurmLauncher") and str(kuma.hydra.mode) == "RunMode.MULTIRUN"
+    assert kuma.hydra.launcher.account == "cs-433" and kuma.hydra.launcher.gpus_per_node == 1
+    assert kuma.trainer.accelerator == "gpu"
+    assert local.data.data_dir == "data/" and kuma.data.data_dir == "/work/cs-433/abdelwah/brainage/data"
+    if config == "eval":  # a cluster eval writes where a local one does
+        assert f"{kuma.hydra.sweep.dir}/abc/eval_val" == f"{kuma.runs_dir}/abc/eval_val"
+
+
+def test_wandb_run_gets_the_config_and_metrics_offline(data_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    overrides = [*data_overrides(data_dir), "trainer.max_epochs=1", "trainer/logger=csv_wandb", "trainer.logger.1.offline=true"]
+    trainer = run_train(tmp_path, "run", overrides)
+    run = trainer.loggers[1].experiment
+    assert run.config["name"] == "run" and run.config["model"]["age_scale"] == pytest.approx(trainer.lightning_module.age_scale)
+    files = Path(run.dir)
+    assert (files / "config.yaml").exists() and (files / "metrics.pt").exists()
+    run.finish()

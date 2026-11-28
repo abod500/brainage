@@ -1,0 +1,11 @@
+# @package trainer
+# Weights & Biases tracking; needs `wandb login` once (or WANDB_API_KEY), or offline: true and `wandb sync` later
+logger:
+  - _target_: lightning.pytorch.loggers.WandbLogger
+    save_dir: ${hydra:runtime.output_dir}/logs # wandb files in <run>/logs/wandb
+    project: brainage
+    entity: null # null: your default entity
+    name: ${name}
+    group: ${name} # the jobs of a -m sweep share it
+    offline: false
+    log_model: false # true: also upload checkpoints

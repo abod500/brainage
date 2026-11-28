@@ -1,0 +1,31 @@
+# @package _global_
+# Submit to the Kuma SLURM cluster (EPFL SCITAS): one GPU job per run, a -m sweep becomes a job array.
+# `uv run brainage compute_node=kuma name=<run> [overrides]`; slurm logs: <sweep dir>/.submitit/<job id>/
+defaults:
+  - override /hydra/launcher: submitit_slurm
+
+matmul_precision: high # L40S Tensor Cores (TF32)
+
+trainer:
+  accelerator: gpu
+  devices: 1
+
+data:
+  data_dir: /work/cs-433/abdelwah/brainage/data
+  num_workers: ${hydra:launcher.cpus_per_task}
+
+hydra:
+  mode: MULTIRUN # submitit only launches multiruns: a single run is job 0 of a one-job sweep
+  launcher:
+    account: cs-433
+    qos: academic # max 4 GPUs per user, 3 days per job
+    partition: l40s # 8 L40S (48 GB) per node; h100 refuses the academic QoS
+    nodes: 1
+    tasks_per_node: 1
+    gpus_per_node: 1
+    cpus_per_task: 8
+    mem_gb: 40 # partition cap: 5.9 GB per CPU
+    timeout_min: 2880
+    name: ${name}
+    array_parallelism: 4 # the QoS GPU limit
+    stderr_to_stdout: true

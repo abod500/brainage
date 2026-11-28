@@ -39,3 +39,15 @@ class EmptyCache(Callback):
     def on_validation_end(self, trainer, pl_module) -> None:
         if self.every_n_steps > 0:
             self.clear()
+
+
+class WeightNorm(Callback):
+    """Log ``train/weight_norm``, the global L2 norm of the trainable parameters, at the end of each train epoch.
+
+    Shows what weight decay does: it stays flat or shrinks under strong decay and grows when decay is weak or off.
+    """
+
+    def on_train_epoch_end(self, trainer, pl_module) -> None:
+        norms = [p.detach().norm(2) for p in pl_module.parameters() if p.requires_grad]
+        if norms:
+            pl_module.log("train/weight_norm", torch.stack(norms).norm(2), on_step=False, on_epoch=True)

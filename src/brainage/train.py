@@ -8,6 +8,7 @@ import torch
 import xarray as xr
 from hydra.core.hydra_config import HydraConfig
 from hydra.utils import instantiate
+from lightning.pytorch.loggers import WandbLogger
 from omegaconf import DictConfig, OmegaConf
 
 from brainage import CONFIG_DIR
@@ -56,6 +57,7 @@ def train(cfg: DictConfig) -> L.Trainer | None:
     if not cfg.overwrite and any((out / "checkpoints").glob("*.ckpt")):
         raise FileExistsError(f"{out} already holds a trained model: pick another name or set overwrite=true")
     L.seed_everything(cfg.seed, workers=True)
+    torch.set_float32_matmul_precision(cfg.matmul_precision)
 
     datamodule = prepare_data(cfg, out)
     if cfg.prepare_only:
@@ -63,10 +65,14 @@ def train(cfg: DictConfig) -> L.Trainer | None:
 
     module = instantiate(cfg.model)
     trainer = instantiate(cfg.trainer)
-    for logger in trainer.loggers:  # e.g. LitLogger: upload the config and processed data with the experiment
-        if hasattr(logger, "log_file"):
+    for logger in trainer.loggers:  # upload the config and processed data with the experiment
+        if hasattr(logger, "log_file"):  # LitLogger
             for file in ("config.yaml", "metrics.pt"):
                 logger.log_file(str(out / file))
+        elif isinstance(logger, WandbLogger):
+            logger.experiment.config.update(OmegaConf.to_container(OmegaConf.load(out / "config.yaml")), allow_val_change=True)
+            for file in ("config.yaml", "metrics.pt"):
+                logger.experiment.save(str(out / file), base_path=str(out), policy="now")
     trainer.fit(module, datamodule=datamodule)
     return trainer
 

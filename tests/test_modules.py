@@ -114,6 +114,7 @@ def test_fit_runs_and_logs_years(tmp_path):
         ("loss=mse", torch.nn.MSELoss),
         ("loss=huber", torch.nn.HuberLoss),
         ("optimizer=sgd", torch.optim.SGD),
+        ("optimizer=adam", torch.optim.Adam),
         ("optimizer=adamw", torch.optim.AdamW),
     ],
 )

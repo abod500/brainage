@@ -1,7 +1,7 @@
 defaults:
   - embedder: res # res | conv | fusion
   - loss: mse # l1 | mse | huber
-  - optimizer: adamw # adamw | sgd
+  - optimizer: adamw # adam | adamw | sgd
   - scheduler: cosine # cosine | none
   - _self_
 

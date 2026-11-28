@@ -103,6 +103,7 @@ def evaluate(cfg: DictConfig) -> dict[str, float]:
     module.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=False)["state_dict"])
     print(f"checkpoint {checkpoint}, {cfg.split} split")
 
+    torch.set_float32_matmul_precision(cfg.matmul_precision)
     trainer = instantiate(cfg.trainer)
     batches = trainer.predict(module, datamodule.eval_dataloader(cfg.split), return_predictions=True)
     predictions = pd.DataFrame(

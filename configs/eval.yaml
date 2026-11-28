@@ -1,9 +1,14 @@
 # Evaluate: `uv run brainage-eval name=<run> [overrides]`; model, data and split come from the run folder.
+defaults:
+  - _self_
+  - compute_node: local # local | kuma (SLURM)
+
 name: trial3
 runs_dir: runs
 checkpoint: last # best | last | a file (absolute or under checkpoints/)
 split: val # val | train
 empty_cache_every_n_steps: 0
+matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor Cores (TF32 / bf16), faster, less precise
 
 data: # overrides of the run's data config (null: keep)
   data_dir: null
@@ -25,3 +30,6 @@ trainer:
 hydra:
   run:
     dir: ${runs_dir}/${name}/eval_${split}
+  sweep: # same folders as a run: `-m name=cv/0,cv/1` -> <runs_dir>/cv/0/eval_val, <runs_dir>/cv/1/eval_val
+    dir: ${runs_dir}
+    subdir: ${name}/eval_${split}

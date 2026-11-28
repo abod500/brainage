@@ -1,16 +1,16 @@
-data_dir: data/
+data_dir: data/ # replaced by compute_node
 label_dir: subject_age_distribution.csv
 image_dir: MPM_skullstripped_anonymized_v3_subsample_350_unique
 channels: ${channels}
 seed: ${seed}
 
-batch_size: 2
+batch_size: 1
 num_workers: 0
 drop_last: true
 preload: false
 
 crop: [16, 0, 57, 7, 9, 7] # tio.Crop [x_ini, x_fin, y_ini, y_fin, z_ini, z_fin], see scripts/crop_background.py
-resol: 2.0 # isotropic voxel size (mm) after the crop
+resol: 1.0 # isotropic voxel size (mm) after the crop
 scale_percentile: 99.5
 flip_prob: 0.5
 flip_axes: [2] # axis 2 is left-right

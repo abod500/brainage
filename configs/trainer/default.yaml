@@ -1,5 +1,5 @@
 defaults:
-  - logger: csv # csv | lit | csv_lit
+  - logger: wandb # csv | lit | csv_lit | wandb | csv_wandb
   - _self_
 
 _target_: lightning.Trainer
@@ -27,5 +27,7 @@ callbacks:
     save_top_k: 1
   - _target_: lightning.pytorch.callbacks.LearningRateMonitor
     logging_interval: epoch
+    log_weight_decay: true # adds lr-<Optimizer>-weight_decay
+  - _target_: brainage.utils.callbacks.WeightNorm # train/weight_norm
   - _target_: brainage.utils.callbacks.EmptyCache
     every_n_steps: ${empty_cache_every_n_steps}

@@ -1,0 +1,14 @@
+# @package trainer
+logger:
+  - _target_: lightning.pytorch.loggers.CSVLogger
+    save_dir: ${hydra:runtime.output_dir}
+    name: logs
+    version: ""
+  - _target_: lightning.pytorch.loggers.WandbLogger
+    save_dir: ${hydra:runtime.output_dir}/logs
+    project: brainage
+    entity: null
+    name: ${name}
+    group: ${name}
+    offline: false
+    log_model: false
