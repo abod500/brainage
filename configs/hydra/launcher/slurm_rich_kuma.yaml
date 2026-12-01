@@ -1,0 +1,8 @@
+# hydra-slurm-rich-launcher (live job table) with the options only it has; the SLURM resources are in compute_node/kuma.yaml.
+defaults:
+  - slurm_rich
+  - _self_
+
+retry_strategy: never # never | prompt | always; a retry reuses the run folder, which overwrite=false refuses
+# retry by hand: the same command + hydra.launcher.filter_job_ids="1,3" overwrite=true
+slurm_query_interval_s: 15 # how often the job table polls SLURM

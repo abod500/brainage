@@ -8,3 +8,4 @@ __pycache__/
 /multirun
 .pytest_cache
 *log
+ARCHITECTURES.md

@@ -8,6 +8,7 @@ defaults:
 
 name: trial3 # run folder: <runs_dir>/<name>
 runs_dir: runs
+checkpoints_dir: null # null: <run>/checkpoints; a path: <run>/checkpoints is a symlink to <checkpoints_dir>/<run>/checkpoints
 overwrite: false # allow a run folder that already has checkpoints
 metrics: /work/cs-433/abdelwah/brainage/runs/res_all/0/metrics.pt # fixes the split (data.fold ignored); null: new split
 prepare_only: false # stop after saving metrics.pt + config.yaml
@@ -17,6 +18,7 @@ matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor C
 seed: 0 # patient split + seed_everything
 channels: [R1, MT, R2S] # filename tokens (also the batch keys), or a {key: token} mapping
 train_val_ratio: 0.8 # data=random only
+age_target: scale # scale: age / percentile | zscore: (age - mean) / std; both from the train ages only
 
 hydra:
   run:

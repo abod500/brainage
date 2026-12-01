@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 import torch
 from torch import nn
 
-from brainage.modules.blocks import ConvBlock, ResBlock, make_conv, pooled_projection
+from brainage.modules.blocks import ConvBlock, GlobalPool3d, ResBlock, make_act, make_conv, make_norm, pooled_projection
 
 
 class Encoder(nn.Module):
@@ -64,6 +64,69 @@ class ResEncoder(Encoder):
         super().__init__(block=ResBlock, **kwargs)
 
 
+class ResNetEncoder(nn.Module):
+    """ResNet-style volume encoder ``(B, in_channels, X, Y, Z) -> (B, embed_dim)`` (He et al. 2016, pre-activation blocks).
+
+    Stem (``stem_kernel`` conv with ``stem_stride``, norm, act, optional 3x3x3 stride-2 max pool), then one stage
+    per width whose first ``ResBlock`` downsamples with stride 2 (except the first stage), then the pooled
+    projection. ``blocks`` is the number of blocks per stage (an int: the same for all stages).
+    ``embed_dim=None`` drops the final linear: the embedding is the pooled features, ``widths[-1] * pool factor``.
+    ``pooled=False`` drops the projection and returns the feature map ``(B, widths[-1], ...)`` for
+    ``SpatialFusionEmbedder``.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 1,
+        widths: Sequence[int] = (64, 128, 256, 512),
+        blocks: int | Sequence[int] = (2, 2, 2, 2),
+        stem_kernel: int = 7,
+        stem_stride: int = 2,
+        stem_pool: bool = True,
+        embed_dim: int | None = None,
+        norm_num_groups: int = 8,
+        norm_eps: float = 1e-5,
+        activation: str = "ReLU",
+        dropout: float = 0.0,
+        pooled: bool = True,
+        pooling: str = "avg",
+    ):
+        super().__init__()
+        widths = [int(w) for w in widths]
+        blocks = [int(blocks)] * len(widths) if isinstance(blocks, int) else [int(b) for b in blocks]
+        if len(blocks) != len(widths) or min(blocks) < 1:
+            raise ValueError(f"blocks must give >= 1 block for each of the {len(widths)} stages, got {blocks}")
+        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation)
+        stem: list[nn.Module] = [
+            make_conv(in_channels, widths[0], stem_kernel, stem_stride),
+            make_norm(widths[0], norm_num_groups, norm_eps),
+            make_act(activation),
+        ]
+        if stem_pool:
+            stem.append(nn.MaxPool3d(3, 2, 1))
+        self.stem = nn.Sequential(*stem)
+        stages = []
+        prev = widths[0]
+        for i, (width, n) in enumerate(zip(widths, blocks)):
+            stage = [ResBlock(prev, width, stride=1 if i == 0 else 2, **block_kwargs)]
+            stage += [ResBlock(width, width, **block_kwargs) for _ in range(n - 1)]
+            stages.append(nn.Sequential(*stage))
+            prev = width
+        self.stages = nn.Sequential(*stages)
+        if pooled:
+            self.projection = nn.Sequential(
+                *pooled_projection(prev, embed_dim, dropout=dropout, pooling=pooling, **block_kwargs)
+            )
+        else:
+            self.projection = nn.Identity()
+        self.pooled = pooled
+        self.out_channels = prev
+        self.embed_dim = prev * GlobalPool3d(pooling).factor if embed_dim is None else embed_dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.projection(self.stages(self.stem(x)))
+
+
 class MultiChannelBase(nn.Module):
     """One encoder per channel (or one ``shared``) plus train-time channel dropout."""
 
@@ -108,20 +171,38 @@ class MultiChannelBase(nn.Module):
 
 
 class MultiChannelEmbedder(MultiChannelBase):
-    """Late fusion: embed each channel to a vector and concatenate, ``{name: (B,1,X,Y,Z)} -> (B, n * embed_dim)``."""
+    """Embed the channels ``{name: (B,1,X,Y,Z)}`` to one vector.
+
+    ``late`` fusion: embed each channel to a vector (one encoder per channel, or one ``shared``) and
+    concatenate, ``-> (B, n * embed_dim)``. ``early`` fusion: stack the channels as the input channels of a
+    single encoder, ``encoder(in_channels=n)``, ``-> (B, embed_dim)``; ``shared`` is implied (and ignored).
+    Channel dropout zeroes whole channels in both modes.
+    """
+
+    FUSIONS = ("late", "early")
 
     def __init__(
         self,
         channels: Sequence[str],
-        encoder: Callable[[], Encoder],
+        encoder: Callable[..., Encoder],
         shared: bool = False,
         channel_dropout: float = 0.0,
+        fusion: str = "late",
     ):
-        super().__init__(channels, encoder, shared, channel_dropout)
+        if fusion not in self.FUSIONS:
+            raise ValueError(f"fusion must be one of {self.FUSIONS}, got {fusion!r}")
+        if fusion == "early":
+            n = len(channels)
+            super().__init__(channels, lambda: encoder(in_channels=n), True, channel_dropout)
+        else:
+            super().__init__(channels, encoder, shared, channel_dropout)
+        self.fusion = fusion
         self.embed_dim = next(iter(self.encoders.values())).embed_dim
-        self.out_features = self.embed_dim * len(self.channels)
+        self.out_features = self.embed_dim * (len(self.channels) if fusion == "late" else 1)
 
     def forward(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
+        if self.fusion == "early":
+            return self.encoders["shared"](torch.cat(self.apply_channel_dropout(inputs), dim=1))
         return torch.cat(self.encode(inputs), dim=1)
 
 

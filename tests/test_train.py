@@ -83,6 +83,30 @@ def test_given_age_scale_is_used_and_recorded(data_dir, tmp_path):
     assert trainer.lightning_module.age_scale == 70.0
 
 
+def test_zscore_target_uses_the_train_ages_only(data_dir, tmp_path):
+    trainer = run_train(tmp_path, "z", [*data_overrides(data_dir), "trainer.max_epochs=1", "age_target=zscore"])
+    metrics = torch.load(tmp_path / "z" / "metrics.pt", weights_only=False)
+    train_ages = metrics.age.values[metrics.split.values == "train"]
+    assert metrics.age_shift.item() == pytest.approx(train_ages.mean()) and metrics.age_scale.attrs["target"] == "zscore"
+    assert metrics.age_scale.item() == pytest.approx(train_ages.std())
+    module = trainer.lightning_module
+    assert (module.age_shift, module.age_scale) == pytest.approx((train_ages.mean(), train_ages.std()))
+
+    results = run_eval(tmp_path, "z")  # predictions back in years
+    assert 0 < results["mae"] < 100
+
+
+def test_a_scale_metrics_file_gets_a_zscore_target_on_its_own_split(data_dir, tmp_path):
+    run_train(tmp_path, "prep", [*data_overrides(data_dir), "prepare_only=true"])  # scale target
+    path = tmp_path / "prep" / "metrics.pt"
+    trainer = run_train(tmp_path, "z", [*data_overrides(data_dir), "trainer.max_epochs=1", f"metrics={path}", "age_target=zscore"])
+    source = torch.load(path, weights_only=False)
+    train_ages = source.age.values[source.split.values == "train"]
+    assert trainer.lightning_module.age_shift == pytest.approx(train_ages.mean())
+    saved = torch.load(tmp_path / "z" / "metrics.pt", weights_only=False)
+    assert (saved.split.values == source.split.values).all() and saved.age_scale.attrs["target"] == "zscore"
+
+
 def test_a_metrics_file_without_age_scale_gets_one(data_dir, tmp_path):
     run_train(tmp_path, "prep", [*data_overrides(data_dir), "prepare_only=true"])
     path = tmp_path / "prep" / "metrics.pt"
@@ -123,6 +147,19 @@ def test_train_refuses_to_overwrite_a_finished_run(data_dir, tmp_path):
     with pytest.raises(FileExistsError, match="overwrite"):
         run_train(tmp_path, "twice", overrides)
     run_train(tmp_path, "twice", [*overrides, "overwrite=true"])
+
+
+def test_checkpoints_dir_holds_the_checkpoints_behind_a_link(data_dir, tmp_path):
+    runs, scratch = tmp_path / "runs", tmp_path / "scratch"
+    overrides = [*data_overrides(data_dir), "trainer.max_epochs=1", f"checkpoints_dir={scratch}"]
+    run_train(runs, "sweep/0", overrides)
+    link = runs / "sweep" / "0" / "checkpoints"
+    assert link.is_symlink() and link.resolve() == (scratch / "sweep" / "0" / "checkpoints").resolve()
+    assert (scratch / "sweep" / "0" / "checkpoints" / "last.ckpt").is_file()
+    assert (runs / "sweep" / "0" / "config.yaml").is_file()  # the rest stays in the run folder
+    with pytest.raises(FileExistsError, match="overwrite"):  # the overwrite check follows the link
+        run_train(runs, "sweep/0", overrides)
+    assert run_eval(runs, "sweep/0")["n"] > 0  # and so does eval
 
 
 @pytest.mark.parametrize("data", ["random", "kfold"])

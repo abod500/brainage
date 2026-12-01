@@ -1,6 +1,7 @@
 _target_: brainage.modules.embedder.MultiChannelEmbedder
 channels: ${channels}
-shared: false # one encoder for all channels
+fusion: late # late: one encoder per channel, concatenated | early: channels stacked into one encoder
+shared: false # late only: one encoder for all channels
 channel_dropout: 0.0
 encoder:
   _target_: brainage.modules.embedder.ResEncoder

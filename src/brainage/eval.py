@@ -96,6 +96,7 @@ def evaluate(cfg: DictConfig) -> dict[str, float]:
     module = instantiate(
         run_cfg.model,
         age_scale=metrics.age_scale.item(),
+        age_shift=metrics.age_shift.item() if "age_shift" in metrics else 0.0,  # runs from before age_shift: 0
         optimizer=None,  # not needed to predict, and keeps runs saved with since-moved schedulers loadable
         scheduler=None,
     )

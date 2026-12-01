@@ -142,19 +142,33 @@ class BrainDataModule(L.LightningDataModule):
         )
         self.metrics = self.metrics.assign(intensity_scale=scales)
 
-    def log_age_scale(self, scale: float | None = None) -> float:
-        """Record ``age_scale`` on ``self.metrics``; ``None``: the ``scale_percentile`` of the train ages, like the images."""
+    def log_age_target(
+        self, target: str = "scale", scale: float | None = None, shift: float | None = None
+    ) -> tuple[float, float]:
+        """Record the age target ``(age - age_shift) / age_scale`` on ``self.metrics``; returns ``(scale, shift)``.
+
+        ``target="scale"``: shift 0, scale the ``scale_percentile`` of the train ages (like the images);
+        ``target="zscore"``: shift the mean and scale the std of the train ages. ``scale`` / ``shift`` given: used as is.
+        """
+        if target not in ("scale", "zscore"):
+            raise ValueError(f"age_target must be 'scale' or 'zscore', not {target!r}")
+        train_ages = self.metrics.age.values[self.metrics.split.values == "train"]  # train only: no val leakage
+        scale_source = "config" if scale is not None else "train set"
+        shift_source = "config" if shift is not None else ("fixed" if target == "scale" else "train set")
         if scale is None:
-            train_ages = self.metrics.age.values[self.metrics.split.values == "train"]
-            scale = float(np.percentile(train_ages, self.scale_percentile))
-            print(f"age scale on {len(train_ages)} train patients: {scale:.3f} (percentile {self.scale_percentile})")
-            source = "train set"
-        else:
-            scale, source = float(scale), "config"
-        attrs = {"units": "years", "source": source, "percentile": self.scale_percentile}
+            if target == "scale":
+                scale = np.percentile(train_ages, self.scale_percentile)
+            else:
+                scale = np.std(train_ages)
+        if shift is None:
+            shift = 0.0 if target == "scale" else np.mean(train_ages)
+        scale, shift = float(scale), float(shift)
+        print(f"age target ({target}) on {len(train_ages)} train patients: (age - {shift:.3f}) / {scale:.3f}")
+        scale_attrs = {"units": "years", "source": scale_source, "target": target, "percentile": self.scale_percentile}
+        shift_attrs = {"units": "years", "source": shift_source}
         self.metrics = self.metrics.drop_vars(["age_mean", "age_std"], errors="ignore")  # old metrics files
-        self.metrics = self.metrics.assign(age_scale=((), scale, attrs))
-        return scale
+        self.metrics = self.metrics.assign(age_scale=((), scale, scale_attrs), age_shift=((), shift, shift_attrs))
+        return scale, shift
 
     def log_preprocessing(self):
         """Record the settings needed to reproduce the preprocessing as attributes of ``self.metrics``."""

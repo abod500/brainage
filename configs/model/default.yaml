@@ -1,5 +1,5 @@
 defaults:
-  - embedder: res # res | conv | fusion
+  - embedder: res # res | conv | resnet | fusion
   - loss: mse # l1 | mse | huber
   - optimizer: adamw # adam | adamw | sgd
   - scheduler: cosine # cosine | none
@@ -16,4 +16,6 @@ head:
   activation: SiLU
   dropout: 0.05
 
-age_scale: null # target = age / age_scale; null: data.scale_percentile of the train ages
+# target = (age - age_shift) / age_scale, set by the top-level age_target; null: computed on the train ages
+age_scale: null # age_target=scale: data.scale_percentile of the train ages; zscore: their std
+age_shift: null # age_target=scale: 0; zscore: the mean of the train ages

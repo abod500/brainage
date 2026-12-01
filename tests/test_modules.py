@@ -9,7 +9,9 @@ from torch.utils.data import DataLoader, Dataset
 
 from brainage import CONFIG_DIR
 from brainage.modules.blocks import GlobalPool3d, ResBlock
-from brainage.modules.embedder import ConvEncoder, MultiChannelEmbedder, ResEncoder, SpatialFusionEmbedder
+from brainage.modules.embedder import (
+    ConvEncoder, MultiChannelEmbedder, ResEncoder, ResNetEncoder, SpatialFusionEmbedder,
+)
 from brainage.utils.callbacks import EmptyCache
 CHANNELS = ["R1", "MT", "R2S"]  # channels of the default config
 SPATIAL = (16, 16, 16)
@@ -43,6 +45,16 @@ def test_resblock_changes_channels_and_keeps_shape():
 def test_resblock_rejects_indivisible_groups():
     with pytest.raises(ValueError, match="divisible"):
         ResBlock(in_channels=6, norm_num_groups=4)
+
+
+def test_resblock_stride_two_halves_the_size_with_a_conv_shortcut():
+    block = ResBlock(8, 16, norm_num_groups=4, stride=2)
+    assert block(torch.randn(2, 8, 21, 14, 18)).shape == (2, 16, 11, 7, 9)  # ceil(n / 2) for odd sizes
+    assert isinstance(block.shortcut, torch.nn.Conv3d) and block.shortcut.stride == (2, 2, 2)
+    same = ResBlock(8, norm_num_groups=4, stride=2)  # same channels, but the skip must downsample too
+    assert same(torch.randn(1, 8, *SPATIAL)).shape == (1, 8, 8, 8, 8)
+    assert isinstance(same.shortcut, torch.nn.Conv3d)
+    assert isinstance(ResBlock(8, 8, norm_num_groups=4, stride=1).shortcut, torch.nn.Identity)
 
 
 @pytest.mark.parametrize("encoder", [ConvEncoder, ResEncoder])
@@ -342,3 +354,113 @@ def test_global_pool_values_and_validation():
     assert torch.equal(GlobalPool3d("avgmax")(x).flatten(), torch.tensor([3.5, 11.5, 7.0, 15.0]))
     with pytest.raises(ValueError):
         GlobalPool3d("median")
+
+
+def _resnet(**kwargs):
+    return ResNetEncoder(**{"widths": [8, 16], "blocks": 1, "norm_num_groups": 4, **kwargs})
+
+
+@pytest.mark.parametrize("pooling, embed_dim, expected", [("avg", None, 16), ("avgmax", None, 32), ("avg", 10, 10)])
+def test_resnet_encoder_output_is_a_vector_for_any_size(pooling, embed_dim, expected):
+    enc = _resnet(pooling=pooling, embed_dim=embed_dim)
+    assert enc.embed_dim == expected and enc.out_channels == 16
+    for shape in ((16, 16, 16), (21, 14, 18)):
+        assert enc(torch.randn(2, 1, *shape)).shape == (2, expected)
+    # embed_dim=None: no final linear, the pooled features are the embedding
+    assert sum(isinstance(m, torch.nn.Linear) for m in enc.projection) == (0 if embed_dim is None else 1)
+
+
+@pytest.mark.parametrize("blocks, counts", [(2, [2, 2]), ([1, 3], [1, 3])])
+def test_resnet_encoder_stages_downsample_in_their_first_block(blocks, counts):
+    enc = _resnet(blocks=blocks)
+    assert [len(stage) for stage in enc.stages] == counts
+    assert all(isinstance(b, ResBlock) for stage in enc.stages for b in stage)
+    assert enc.stages[0][0].conv1.stride == (1, 1, 1)
+    assert enc.stages[1][0].conv1.stride == (2, 2, 2) and isinstance(enc.stages[1][0].shortcut, torch.nn.Conv3d)
+    assert all(b.conv1.stride == (1, 1, 1) for stage in enc.stages for b in stage[1:])
+
+
+def test_resnet_stem_pool_is_optional_and_blocks_are_validated():
+    assert any(isinstance(m, torch.nn.MaxPool3d) for m in _resnet().stem)
+    assert not any(isinstance(m, torch.nn.MaxPool3d) for m in _resnet(stem_pool=False).stem)
+    for blocks in ([1, 1, 1], [1, 0]):  # one count per width, each at least 1
+        with pytest.raises(ValueError):
+            _resnet(blocks=blocks)
+
+
+def test_unpooled_resnet_returns_the_feature_map_and_works_in_spatial_fusion():
+    enc = _resnet(pooled=False)
+    out = enc(torch.randn(2, 1, *SPATIAL))
+    assert out.ndim == 5 and out.shape[:2] == (2, 16) == (2, enc.out_channels)
+    assert isinstance(enc.projection, torch.nn.Identity)
+    no_pool = _resnet(pooled=False, stem_pool=False)(torch.randn(2, 1, *SPATIAL))
+    assert no_pool.shape[2:] == tuple(2 * s for s in out.shape[2:])
+    emb = SpatialFusionEmbedder(CHANNELS, lambda **kw: _resnet(**kw), embed_dim=10, norm_num_groups=4)
+    assert emb({m: torch.randn(2, 1, *SPATIAL) for m in CHANNELS}).shape == (2, 10)
+
+
+ENCODERS = {  # factories that accept in_channels, as early fusion needs
+    "conv": lambda **kw: ConvEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4, **kw),
+    "res": lambda **kw: ResEncoder(widths=[8, 16], embed_dim=10, norm_num_groups=4, **kw),
+    "resnet": lambda **kw: _resnet(embed_dim=10, **kw),
+}
+
+
+def _early(encoder="res", channel_dropout=0.0):
+    return MultiChannelEmbedder(CHANNELS, ENCODERS[encoder], fusion="early", channel_dropout=channel_dropout)
+
+
+@pytest.mark.parametrize("encoder", list(ENCODERS))
+def test_early_fusion_stacks_the_channels_into_one_encoder(encoder):
+    emb = _early(encoder)
+    assert emb.fusion == "early" and list(emb.encoders) == ["shared"]
+    first_conv = next(m for m in emb.modules() if isinstance(m, torch.nn.Conv3d))
+    assert first_conv.in_channels == 3
+    out = emb({m: torch.randn(2, 1, *SPATIAL) for m in CHANNELS})
+    assert out.shape == (2, 10) == (2, emb.out_features)
+
+
+def test_early_fusion_channel_dropout_zeroes_whole_channels_in_training_only():
+    emb = _early(channel_dropout=0.5)
+    mask = torch.tensor([[True, False, False], [False, True, True]])
+    emb.dropped_channels = lambda n, device=None: mask
+    x = {c: torch.randn(2, 1, *SPATIAL) for c in CHANNELS}
+    reference = _early()
+    reference.load_state_dict(emb.state_dict())
+    masked = {c: x[c] * (~mask[:, i]).float().view(-1, 1, 1, 1, 1) for i, c in enumerate(CHANNELS)}
+    emb.train()
+    assert torch.allclose(emb(x), reference.eval()(masked), atol=1e-5)
+    emb.eval()  # dropout is off in eval mode
+    assert torch.allclose(emb(x), reference(x), atol=1e-5)
+
+
+def test_multichannel_embedder_rejects_unknown_fusion():
+    with pytest.raises(ValueError, match="fusion"):
+        MultiChannelEmbedder(CHANNELS, ENCODERS["res"], fusion="middle")
+
+
+RESNET = [
+    "model/embedder=resnet",
+    "model.age_scale=80.0",
+    "model.embedder.encoder.widths=[8,16]",
+    "model.embedder.encoder.blocks=[1,1]",
+    "model.embedder.encoder.norm_num_groups=4",
+]
+EARLY = "model.embedder.fusion=early"
+
+
+@pytest.mark.parametrize(
+    "overrides, out_features",
+    [
+        (RESNET, 3 * 16),  # embed_dim null: widths[-1] per channel
+        ([*RESNET, EARLY], 16),
+        (["model/embedder=res", *TINY, EARLY], 12),
+        (["model/embedder=conv", *TINY, EARLY], 12),
+    ],
+)
+def test_config_builds_resnet_and_early_fusion(overrides, out_features):
+    module = instantiate(cfg_for(*overrides).model)
+    assert module.embedder.out_features == out_features == module.head.layers[0].in_features
+    assert len(module.embedder.encoders) == (1 if module.embedder.fusion == "early" else 3)
+    batch = next(iter(DataLoader(FakeBatches(), batch_size=2)))
+    assert module(module._unpack(batch)[0]).shape == (2,)

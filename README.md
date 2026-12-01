@@ -1,7 +1,8 @@
 # brainage
 
 Brain-age regression from three MPM maps (R1, MT, R2*): each volume is embedded to a vector by a
-3D conv or residual encoder, the vectors are concatenated and an MLP head regresses the age.
+3D conv, residual or ResNet encoder, the vectors are concatenated (late fusion; or the maps are stacked as
+the input channels of one encoder, early fusion) and an MLP head regresses the age.
 
 ## Layout
 
@@ -10,15 +11,16 @@ configs/
   train.yaml             defaults, run name, seed, channels, train_val_ratio, hydra run/sweep dirs
   eval.yaml              run name, checkpoint, split, data overrides, trainer
   data/                  base (paths, loading, preprocessing), random | kfold split
-  model/                 BrainAgeModule: head, age_scale; groups embedder, loss, optimizer, scheduler
+  model/                 BrainAgeModule: head, age_scale/age_shift; groups embedder (res | conv | resnet | fusion),
+                         loss, optimizer, scheduler
   trainer/               lightning.Trainer, logger, checkpoint callbacks
   compute_node/          local (default) | kuma: where runs execute (SLURM launcher, GPU, data path)
 src/brainage/
   data/datamodule.py     LightningDataModules (whole volumes, seeded split, metrics xarray)
   data/transforms.py     ChannelScale, RoundedResample
   data/stats.py          exact streaming foreground percentiles (the channel scales)
-  modules/blocks.py      conv/norm/act helpers, GlobalPool3d, ResBlock, ConvBlock
-  modules/embedder.py    Conv/Res encoders, multichannel and spatial-fusion embedders
+  modules/blocks.py      conv/norm/act helpers, GlobalPool3d, ResBlock (stride 1 or 2), ConvBlock
+  modules/embedder.py    Conv/Res/ResNet encoders, multichannel (late | early fusion) and spatial-fusion embedders
   modules/head.py        MLP head
   models/lightning.py    BrainAgeModule: loss, metrics (years), optimizer, scheduler
   utils/callbacks.py     EmptyCache, WeightNorm
@@ -37,13 +39,16 @@ scripts/                 crop_background.py, visualize_batch.py
 uv run brainage name=res_all
 uv run brainage name=conv_huber model/embedder=conv model/loss=huber trainer.max_epochs=50
 uv run brainage name=dropout model.embedder.channel_dropout=0.3
+uv run brainage name=resnet18 model/embedder=resnet
+uv run brainage name=resnet_early model/embedder=resnet model.embedder.fusion=early
 ```
 
 ```
 runs/<name>/
   config.yaml      the resolved config (the model and data are rebuilt from it at eval time)
   metrics.pt       the datamodule's xarray: patient split, ages, channel intensity scales,
-                   age_scale (train-set percentile unless model.age_scale is set),
+                   age_scale / age_shift of the age target (train set unless model.age_scale /
+                   model.age_shift are set),
                    preprocessing attributes. Load: torch.load(path, weights_only=False)
   checkpoints/     best-epoch*.ckpt (lowest val/mae) and last.ckpt (final epoch)
   logs/            the logger's files: wandb/ (default), metrics.csv + hparams.yaml (csv), litlogger/ (lit)
@@ -109,7 +114,7 @@ uses the same patients and scales (and skips the pass over the volumes):
 ```
 uv run brainage name=prep prepare_only=true metrics=null
 uv run brainage -m name=lr metrics=runs/prep/metrics.pt model.optimizer.lr=1e-4,3e-4,1e-3
-uv run brainage -m name=arch metrics=runs/prep/metrics.pt model/embedder=res,conv,fusion
+uv run brainage -m name=arch metrics=runs/prep/metrics.pt model/embedder=res,conv,resnet,fusion
 ```
 
 **Grids**: several swept keys give their Cartesian product; the last key varies fastest, so
@@ -131,9 +136,12 @@ Rerunning a sweep with the same `name` fails on the first job that already has c
 
 ### Normalization
 
-Each channel is divided by the `data.scale_percentile` percentile of its train-set foreground voxels, and the
-age target by the same percentile of the train ages (`age_scale`); predictions and metrics are in years.
-Runs trained before this change used `(age - mean) / std` and cannot be evaluated with the current code.
+Each channel is divided by the `data.scale_percentile` percentile of its train-set foreground voxels. The model
+regresses `(age - age_shift) / age_scale`, chosen by `age_target` and computed on the train ages only:
+`age_target=scale` (default) divides by the same percentile (`age_shift = 0`); `age_target=zscore` uses the
+train mean and std. Predictions and metrics are in years. A `metrics=` file made with another `age_target`
+keeps its split but gets the target recomputed on its train patients.
+Runs trained before `age_scale` existed used `(age - mean) / std` and cannot be evaluated with the current code.
 
 ### Resolution and GPU memory
 
@@ -200,7 +208,7 @@ to `runs/<name>/eval_<split>/`: `predictions.csv` (patient, age, pred, error) an
 
 ## Cluster (Kuma, SLURM)
 
-`compute_node=kuma` sends the run to the Kuma cluster (EPFL SCITAS) through Hydra's submitit launcher, with
+`compute_node=kuma` sends the run to the Kuma cluster (EPFL SCITAS) through a submitit-based Hydra launcher, with
 no batch script to write. Every other override works as usual. The settings are in `configs/compute_node/kuma.yaml`:
 account `cs-433`, QoS `academic`, partition `l40s`, 1 L40S GPU, 8 CPUs (also used as `data.num_workers`),
 40 GB RAM, a 48 h limit, and `matmul_precision=high`.
@@ -231,9 +239,15 @@ uv run brainage compute_node=kuma name=lr model.optimizer.lr=1e-4,3e-4,1e-3
   instead of `runs/<name>/`. Evaluate it with `name=<name>/0`.
 - **A list of values becomes a SLURM job array**, one GPU job per value. At most 4 run at the same time
   (`array_parallelism`, the QoS limit of 4 GPUs per user), and the rest wait in the queue.
-- **The submit command waits until every job has finished**, printing nothing. Start it inside `tmux`
-  or `screen`, or with `nohup ... &`, so that logging out does not interrupt it. The jobs live in SLURM:
-  to stop them, use `scancel`; closing the terminal does not stop them.
+- **The submit command waits until every job has finished**, showing a live table of the jobs (state,
+  overrides, failures) from [hydra-slurm-rich-launcher](https://github.com/creinders/hydra-slurm-rich-launcher)
+  (`configs/hydra/launcher/slurm_rich_kuma.yaml`). Start it inside `tmux` or `screen` so that logging out
+  does not interrupt it. Ctrl-C asks whether to cancel the jobs; otherwise they live in SLURM and closing
+  the terminal does not stop them (`scancel` does). A job whose Python raised (e.g. disk quota) is shown as failed,
+  with its traceback, and the command ends with `RuntimeError: N jobs failed`. Failed jobs are not retried
+  automatically (a retry would reuse a run folder that already has checkpoints): rerun them with the same
+  command plus `hydra.launcher.filter_job_ids="1,3" overwrite=true`. `hydra/launcher=submitit_slurm` switches
+  back to the plain submitit launcher (no table, no failure report).
 
 Change the resources for one submission through `hydra.launcher`:
 
@@ -287,7 +301,11 @@ Each job's folder `runs/<name>/.submitit/<job id>/` also holds the generated `sb
 A log ending in `slurmstepd: ... oom_kill` / `srun: error: ... Out Of Memory` means the job ran out of host RAM
 (not GPU memory): raise `hydra.launcher.mem_gb` (the partition caps it at 5.9 GB per CPU) or lower
 `data.num_workers`.
-The run folders (`config.yaml`, `metrics.pt`, `checkpoints/`, `logs/`) are written to the same place as for a local run.
+The run folders (`config.yaml`, `metrics.pt`, `checkpoints/`, `logs/`) are written to the same place as for a local run,
+except the checkpoints: `compute_node=kuma` sets `checkpoints_dir=/scratch/abdelwah/brainage/runs`, so
+`runs/<name>/checkpoints` is a symlink to `/scratch/abdelwah/brainage/runs/<name>/checkpoints` (eval follows it).
+/scratch has no backup and deletes files older than 30 days: copy the checkpoints worth keeping back to /work
+(`cp -L` or `rsync -L`). `checkpoints_dir=null` keeps them in the run folder.
 
 ### Evaluate on the cluster
 

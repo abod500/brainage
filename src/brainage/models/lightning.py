@@ -1,4 +1,4 @@
-"""Brain-age LightningModule: embedder -> head, trained on ``age / age_scale``, metrics in years."""
+"""Brain-age LightningModule: embedder -> head, trained on ``(age - age_shift) / age_scale``, metrics in years."""
 
 from collections.abc import Callable
 
@@ -9,7 +9,10 @@ from torchmetrics import MeanAbsoluteError, MeanSquaredError
 
 
 class BrainAgeModule(L.LightningModule):
-    """Regress ``age / age_scale`` from a torchio batch; ``head``, ``optimizer`` and ``scheduler`` are factories."""
+    """Regress ``(age - age_shift) / age_scale`` from a torchio batch; ``head``, ``optimizer`` and ``scheduler`` are factories.
+
+    ``age_shift=0``: ``age / percentile`` target; ``age_shift=mean, age_scale=std`` (train set): z-score target.
+    """
 
     def __init__(
         self,
@@ -19,6 +22,7 @@ class BrainAgeModule(L.LightningModule):
         loss: nn.Module,
         optimizer: Callable[..., torch.optim.Optimizer],
         age_scale: float,
+        age_shift: float | None = 0.0,
         scheduler: Callable[..., object] | None = None,
         scheduler_interval: str = "epoch",
     ):
@@ -32,6 +36,7 @@ class BrainAgeModule(L.LightningModule):
         self.scheduler_factory = scheduler
         self.scheduler_interval = scheduler_interval
         self.age_scale = age_scale
+        self.age_shift = 0.0 if age_shift is None else age_shift
         self.train_mae = MeanAbsoluteError()
         self.val_mae = MeanAbsoluteError()
         self.val_rmse = MeanSquaredError(squared=False)
@@ -42,7 +47,7 @@ class BrainAgeModule(L.LightningModule):
 
     def forward(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
         """Predicted age in years."""
-        return self.scaled_age(inputs) * self.age_scale
+        return self.scaled_age(inputs) * self.age_scale + self.age_shift
 
     def _unpack(self, batch) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         return {m: batch[m]["data"] for m in self.channels}, batch["age"].float()
@@ -51,8 +56,8 @@ class BrainAgeModule(L.LightningModule):
         """``(loss on the scaled age, predicted years, true years)``."""
         inputs, age = self._unpack(batch)
         pred = self.scaled_age(inputs)
-        loss = self.loss_fn(pred, age / self.age_scale)
-        return loss, pred.detach() * self.age_scale, age
+        loss = self.loss_fn(pred, (age - self.age_shift) / self.age_scale)
+        return loss, pred.detach() * self.age_scale + self.age_shift, age
 
     def training_step(self, batch, batch_idx):
         loss, years, age = self._shared_step(batch)

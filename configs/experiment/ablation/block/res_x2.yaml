@@ -1,0 +1,10 @@
+# @package _global_
+# Block ablation: pre-activation ResBlock, 2 blocks/stage
+defaults:
+  - override /model/embedder: res
+  - _self_
+
+model:
+  embedder:
+    encoder:
+      blocks_per_stage: 2

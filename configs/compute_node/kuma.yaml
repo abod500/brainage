@@ -2,9 +2,12 @@
 # Submit to the Kuma SLURM cluster (EPFL SCITAS): one GPU job per run, a -m sweep becomes a job array.
 # `uv run brainage compute_node=kuma name=<run> [overrides]`; slurm logs: <sweep dir>/.submitit/<job id>/
 defaults:
-  - override /hydra/launcher: submitit_slurm
+  - override /hydra/launcher: slurm_rich_kuma # live job table, configs/hydra/launcher/; hydra/launcher=submitit_slurm: plain submitit
 
 matmul_precision: high # L40S Tensor Cores (TF32)
+# /work is near its quota: checkpoints go to /scratch (no backup, files older than 30 days are deleted);
+# config.yaml, metrics.pt, logs and evals stay in runs/<name>
+checkpoints_dir: /scratch/abdelwah/brainage/runs
 
 trainer:
   accelerator: gpu
@@ -24,7 +27,7 @@ hydra:
     gpus_per_node: 1 # >1: multi-GPU DDP (QoS max 4); raise mem_gb with it
     tasks_per_node: ${.gpus_per_node} # Lightning on SLURM wants one task per GPU
     cpus_per_task: 8 # per task, i.e. per GPU
-    mem_gb: 40 # per node, shared by all tasks; partition cap: 5.9 GB per CPU
+    mem_gb: 46 # per node, shared by all tasks; partition cap: 5.9 GB per CPU
     timeout_min: 2880
     name: ${name}
     array_parallelism: 4 # the QoS GPU limit

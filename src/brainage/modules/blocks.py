@@ -49,25 +49,37 @@ class GlobalPool3d(nn.Module):
 
 
 def pooled_projection(
-    in_channels: int, out_features: int, norm_num_groups: int, norm_eps: float, activation: str, dropout: float, pooling: str
+    in_channels: int,
+    out_features: int | None,
+    norm_num_groups: int,
+    norm_eps: float,
+    activation: str,
+    dropout: float,
+    pooling: str,
 ) -> list[nn.Module]:
-    """Feature map -> vector: norm, act, global pool, flatten, dropout, linear."""
+    """Feature map -> vector: norm, act, global pool, flatten, dropout, linear.
+
+    ``out_features=None`` omits the linear layer: the vector is the pooled features, ``in_channels * pool.factor``.
+    """
     pool = GlobalPool3d(pooling)
-    return [
+    layers = [
         make_norm(in_channels, norm_num_groups, norm_eps),
         make_act(activation),
         pool,
         nn.Flatten(),
         nn.Dropout(dropout),
-        nn.Linear(in_channels * pool.factor, out_features),
     ]
+    if out_features is not None:
+        layers.append(nn.Linear(in_channels * pool.factor, out_features))
+    return layers
 
 
 class ResBlock(nn.Module):
-    """Pre-activation residual block ``x + conv(act(norm(conv(act(norm(x))))))``, 1x1 conv skip if channels change.
+    """Pre-activation residual block ``x + conv(act(norm(conv(act(norm(x))))))``, 1x1 conv skip if the shape changes.
 
-    Adapted from MONAI's AutoencoderKL ``AEKLResBlock`` (monai/networks/nets/autoencoderkl.py), itself after
-    He et al., "Identity Mappings in Deep Residual Networks", ECCV 2016 (arXiv:1603.05027).
+    ``stride=2`` downsamples inside the block (strided first conv and 1x1 strided skip), as in the first block
+    of a ResNet stage. Adapted from MONAI's AutoencoderKL ``AEKLResBlock`` (monai/networks/nets/autoencoderkl.py),
+    itself after He et al., "Identity Mappings in Deep Residual Networks", ECCV 2016 (arXiv:1603.05027).
     """
 
     def __init__(
@@ -77,15 +89,17 @@ class ResBlock(nn.Module):
         norm_num_groups: int = 8,
         norm_eps: float = 1e-6,
         activation: str = "SiLU",
+        stride: int = 1,
     ):
         super().__init__()
         out_channels = in_channels if out_channels is None else out_channels
         self.norm1 = make_norm(in_channels, norm_num_groups, norm_eps)
-        self.conv1 = make_conv(in_channels, out_channels)
+        self.conv1 = make_conv(in_channels, out_channels, stride=stride)
         self.norm2 = make_norm(out_channels, norm_num_groups, norm_eps)
         self.conv2 = make_conv(out_channels, out_channels)
         self.act = make_act(activation)
-        self.shortcut = nn.Identity() if in_channels == out_channels else make_conv(in_channels, out_channels, 1)
+        identity = in_channels == out_channels and stride == 1
+        self.shortcut = nn.Identity() if identity else make_conv(in_channels, out_channels, 1, stride)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.conv1(self.act(self.norm1(x)))
