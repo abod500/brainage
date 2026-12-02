@@ -1,5 +1,5 @@
 # @package _global_
-# Block ablation: ResNet-style encoder, ResNet-10 depth
+# Block ablation: ResNet-style encoder, ResNet-10 depth (block layout as in He et al. 2016)
 defaults:
   - override /model/embedder: resnet
   - _self_

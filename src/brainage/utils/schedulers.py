@@ -11,7 +11,7 @@ def warmup_cosine(
     warmup_start_factor: float = 0.01,
     eta_min: float = 0.0,
 ) -> LRScheduler:
-    """Linear warmup from ``warmup_start_factor * lr`` then cosine decay to ``eta_min``, ``T_max`` steps in total."""
+    """Linear warmup from ``warmup_start_factor * lr`` then cosine decay to ``eta_min`` (SGDR, arXiv:1608.03983), ``T_max`` steps in total."""
     warmup = max(0, min(int(warmup_epochs), int(T_max) - 1))  # capped so very short runs still work
     cosine = CosineAnnealingLR(optimizer, T_max=int(T_max) - warmup, eta_min=eta_min)
     if warmup == 0:

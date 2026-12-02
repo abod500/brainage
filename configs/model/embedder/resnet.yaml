@@ -2,19 +2,21 @@ _target_: brainage.modules.embedder.MultiChannelEmbedder
 channels: ${channels}
 fusion: late # late: one encoder per channel, embeddings concatenated | early: channels stacked as the input channels of one encoder
 shared: false # late only: one encoder for all channels
-channel_dropout: 0.0
+channel_dropout: 0.0 # probability of dropping a whole channel
 encoder:
   _target_: brainage.modules.embedder.ResNetEncoder
   _partial_: true
   in_channels: 1 # early fusion replaces it with the number of channels
   widths: [32, 64, 128, 256]
-  blocks: [2, 2, 2, 2] # ResNet-18; [1, 1, 1, 1]: ResNet-10; [3, 4, 6, 3]: ResNet-34
+  blocks: [2, 2, 2, 2] # ResNet-18 (He et al. 2016); [1, 1, 1, 1]: ResNet-10; [3, 4, 6, 3]: ResNet-34
+  strides: 2 # as in res: an int, or one per stage, e.g. [1, 2, 2, 2]
   stem_kernel: 7
   stem_stride: 2
   stem_pool: true # 3x3x3 max-pool, stride 2 (with the stem: 4x downsampling before the first stage)
   embed_dim: null # null: the pooled features go straight to the head, as in ResNet
-  norm_num_groups: 8 # must divide every width
-  norm_eps: 1e-5
+  norm: group # batch (arXiv:1502.03167) | group (arXiv:1803.08494) | instance | layer
+  norm_num_groups: 8 # group norm only: must divide every width
+  norm_eps: 1e-6
   activation: SiLU
   dropout: 0.0
   pooling: avg # avg | max | avgmax

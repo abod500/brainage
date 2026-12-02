@@ -6,12 +6,14 @@ import lightning as L
 import torch
 import xarray as xr
 from hydra.core.hydra_config import HydraConfig
+from hydra.types import RunMode
 from hydra.utils import instantiate
 from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.utilities import rank_zero_only
 from omegaconf import DictConfig, OmegaConf
 
 from brainage.data.datamodule import BrainDataModule, preprocessing_from_metrics
+from brainage.utils.sweep import link_job_number
 
 
 def use_preprocessing_from(cfg: DictConfig, metrics: xr.Dataset) -> None:
@@ -57,27 +59,6 @@ def prepare_data(cfg: DictConfig, out: Path) -> BrainDataModule:
     return datamodule
 
 
-@rank_zero_only
-def print_summary(trainer: L.Trainer, out: Path) -> None:
-    """Print the run folder, how far training got, the best checkpoint, the last logged metrics and the tracker link."""
-    lines = [
-        f"run folder: {out}",
-        f"status: {trainer.state.status.value}, {trainer.current_epoch} epochs, {trainer.global_step} steps",
-    ]
-    best = trainer.checkpoint_callback  # the first ModelCheckpoint: the one monitoring val/mae
-    if best is not None and best.best_model_path:
-        score = "" if best.best_model_score is None else f" ({best.monitor} = {best.best_model_score.item():.4g})"
-        lines.append(f"best checkpoint: {best.best_model_path}{score}")
-    metrics = {k: v.item() for k, v in sorted(trainer.callback_metrics.items()) if v.numel() == 1}
-    if metrics:
-        lines.append("last logged metrics:")
-        lines += [f"  {k}: {v:.4g}" for k, v in metrics.items()]
-    for logger in trainer.loggers:
-        if isinstance(logger, WandbLogger) and getattr(logger.experiment, "url", None):
-            lines.append(f"wandb: {logger.experiment.url}")
-    print("\n".join(["", "=" * 20 + " summary " + "=" * 20, *lines, "=" * 49]))
-
-
 def link_checkpoints(cfg: DictConfig, out: Path) -> None:
     """With ``checkpoints_dir`` set, ``<out>/checkpoints`` becomes a symlink to ``<checkpoints_dir>/<out under runs_dir>/checkpoints``.
 
@@ -115,8 +96,11 @@ def upload_run_files(trainer: L.Trainer, out: Path) -> None:
 
 def start_run(cfg: DictConfig) -> Path:
     """Create the run folder, link the checkpoints, refuse to overwrite a trained run, seed and set the precision."""
-    out = Path(HydraConfig.get().runtime.output_dir)
+    hydra_cfg = HydraConfig.get()
+    out = Path(hydra_cfg.runtime.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if hydra_cfg.mode == RunMode.MULTIRUN and rank_zero_only.rank == 0:
+        link_job_number(out, hydra_cfg.job.num)  # <sweep dir>/<job number> -> the named job folder
     link_checkpoints(cfg, out)
     if not cfg.overwrite and any((out / "checkpoints").glob("*.ckpt")):
         raise FileExistsError(f"{out} already holds a trained model: pick another name or set overwrite=true")

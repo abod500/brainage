@@ -29,5 +29,11 @@ callbacks:
     logging_interval: epoch
     log_weight_decay: true # adds lr-<Optimizer>-weight_decay
   - _target_: brainage.utils.callbacks.WeightNorm # train/weight_norm
+  - _target_: brainage.utils.callbacks.GradStats # grad/*, update/*: data gradient vs weight decay, step size (total + per layer)
+    every_n_steps: ${trainer.log_every_n_steps} # 0: off
+    per_layer: true
   - _target_: brainage.utils.callbacks.EmptyCache
     every_n_steps: ${empty_cache_every_n_steps}
+  - _target_: brainage.utils.callbacks.SaliencyMaps # train/saliency + val/saliency images in wandb (needs the wandb logger)
+    every_n_epochs: 5 # 0: off
+    n_subjects: 3

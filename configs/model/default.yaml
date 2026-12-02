@@ -11,7 +11,7 @@ channels: ${channels}
 head:
   _target_: brainage.modules.head.MLPHead
   _partial_: true
-  hidden_dims: [256, 256, 256, 256]
+  hidden_dims: [128]
   out_features: 1
   activation: SiLU
   dropout: 0.05

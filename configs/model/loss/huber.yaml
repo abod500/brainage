@@ -1,2 +1,2 @@
 _target_: torch.nn.HuberLoss
-delta: 1.0
+delta: 1.0 # quadratic below delta, linear above (target units)

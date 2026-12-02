@@ -206,6 +206,17 @@ The split, channel scales and age scale are read from `metrics.pt` (nothing is r
 to `runs/<name>/eval_<split>/`: `predictions.csv` (patient, age, pred, error) and `results.yaml`
 (n, mae, rmse, bias, pearson r, r2, in years), plus `parity.png` (predicted vs. true age).
 
+`name` can be a sweep folder: `uv run brainage-eval name=ablation/block` evaluates every run in it and writes
+`runs/ablation/block/eval_val/` with one `parity.png` (a colour per run, MAE and r in the legend),
+`results.csv` and `predictions.csv`; each run also keeps its own `eval_val/`.
+
+`saliency.fraction=<0..1>` adds gradient saliency maps for that random share of the split (`1` = the whole set):
+one PNG per subject in `<eval dir>/saliency/<patient>.png`, with a row per run when `name` is a sweep (same
+subjects and planes for every run, so they compare directly). `saliency.frames` picks the three planes:
+`middle` (default), `peak` (through each run's own saliency maximum), or fractions of the volume,
+`saliency.frames=[0.4,0.5,0.6]` for x, y, z. Example: `uv run brainage-eval name=ablation/block saliency.fraction=0.1`.
+Maps need a GPU for speed (on kuma: `compute_node=kuma`).
+
 ## Cluster (Kuma, SLURM)
 
 `compute_node=kuma` sends the run to the Kuma cluster (EPFL SCITAS) through a submitit-based Hydra launcher, with

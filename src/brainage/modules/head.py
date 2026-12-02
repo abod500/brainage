@@ -22,9 +22,9 @@ class MLPHead(nn.Module):
         super().__init__()
         layers: list[nn.Module] = []
         prev = in_features
-        for dim in hidden_dims:
-            layers += [nn.Linear(prev, int(dim)), make_act(activation), nn.Dropout(dropout)]
-            prev = int(dim)
+        for dim in map(int, hidden_dims):
+            layers += [nn.Linear(prev, dim), make_act(activation), nn.Dropout(dropout)]
+            prev = dim
         layers.append(nn.Linear(prev, out_features))
         self.layers = nn.Sequential(*layers)
 

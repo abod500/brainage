@@ -1,4 +1,4 @@
-# Evaluate: `uv run brainage-eval name=<run> [overrides]`; model, data and split come from the run folder.
+# Evaluate: `uv run brainage-eval name=<run or sweep folder> [overrides]`; model, data and split come from the run folder.
 defaults:
   - _self_
   - compute_node: local # local | kuma (SLURM)
@@ -15,6 +15,14 @@ data: # overrides of the run's data config (null: keep)
   batch_size: null
   num_workers: null
   preload: null
+
+saliency: # gradient saliency maps per subject -> <eval dir>/saliency/<patient>.png, runs of a sweep side by side
+  fraction: 0.0 # share of the split, picked at random: 0 = off, 1 = every subject
+  seed: 0
+  frames: middle # planes through: middle | peak (each run's saliency maximum) | [fx, fy, fz] fractions of the volume, e.g. [0.4, 0.5, 0.6]
+  percentile: 99.5 # saliency clipped at this percentile
+  alpha: 0.5
+  dpi: 150
 
 trainer:
   _target_: lightning.Trainer

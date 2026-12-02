@@ -10,7 +10,7 @@ name: trial3 # run folder: <runs_dir>/<name>
 runs_dir: runs
 checkpoints_dir: null # null: <run>/checkpoints; a path: <run>/checkpoints is a symlink to <checkpoints_dir>/<run>/checkpoints
 overwrite: false # allow a run folder that already has checkpoints
-metrics: /work/cs-433/abdelwah/brainage/runs/res_all/0/metrics.pt # fixes the split (data.fold ignored); null: new split
+metrics: /work/cs-433/abdelwah/brainage/runs/metrics/0/metrics.pt # fixes the split (data.fold ignored); null: new split
 prepare_only: false # stop after saving metrics.pt + config.yaml
 empty_cache_every_n_steps: 0 # 0: off
 matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor Cores (TF32 / bf16), faster, less precise
@@ -18,11 +18,19 @@ matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor C
 seed: 0 # patient split + seed_everything
 channels: [R1, MT, R2S] # filename tokens (also the batch keys), or a {key: token} mapping
 train_val_ratio: 0.8 # data=random only
-age_target: scale # scale: age / percentile | zscore: (age - mean) / std; both from the train ages only
+age_target: zscore # scale: age / percentile | zscore: (age - mean) / std; both from the train ages only
+sweep_keys: [] # set by `uv run brainage` to the keys the command line sweeps; they name the job folders
 
 hydra:
   run:
     dir: ${runs_dir}/${name}
-  sweep: # -m data=kfold data.fold=0,1,2,3,4 -> <runs_dir>/<name>/<job number>
+  # -m model/embedder=res,conv model.optimizer.lr=1e-4 -> <runs_dir>/<name>/embedder=res (only the swept keys, short),
+  # plus <runs_dir>/<name>/0 -> embedder=res; nothing swept -> <runs_dir>/<name>/0 (brainage.utils.sweep)
+  sweep:
     dir: ${runs_dir}/${name}
-    subdir: ${hydra.job.num}
+    subdir: ${sweep_subdir:${hydra.overrides.task},${sweep_keys},${hydra.job.num}}
+  job:
+    config:
+      override_dirname:
+        item_sep: _
+        exclude_keys: [name, runs_dir, checkpoints_dir, overwrite, metrics, compute_node, sweep_keys, hydra.launcher.filter_job_ids]

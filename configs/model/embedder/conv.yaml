@@ -2,15 +2,17 @@ _target_: brainage.modules.embedder.MultiChannelEmbedder
 channels: ${channels}
 fusion: late # late: one encoder per channel, concatenated | early: channels stacked into one encoder
 shared: false # late only: one encoder for all channels
-channel_dropout: 0.0
+channel_dropout: 0.0 # probability of dropping a whole channel
 encoder:
   _target_: brainage.modules.embedder.ConvEncoder
   _partial_: true
   in_channels: 1
   widths: [16, 32, 64, 128]
-  blocks_per_stage: 1
-  embed_dim: 128 # per channel
-  norm_num_groups: 8 # must divide every width
+  blocks: 1 # per stage: an int (all stages) or a list, one entry per width, e.g. [2, 2, 2, 2]
+  strides: 2 # downsampling between stages: an int (stages after the first) or a list, one entry per width, e.g. [1, 2, 2, 1]
+  embed_dim: null # per channel; null: the last width
+  norm: group # batch | group | instance | layer
+  norm_num_groups: 8 # group norm only (Wu & He 2018, arXiv:1803.08494): must divide every width
   norm_eps: 1e-6
   activation: SiLU
   dropout: 0.0

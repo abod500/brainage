@@ -1,4 +1,4 @@
 _target_: torch.optim.AdamW
 _partial_: true
 lr: 1.0e-4
-weight_decay: 0.05
+weight_decay: 0.05 # decoupled (Loshchilov & Hutter 2019, arXiv:1711.05101)

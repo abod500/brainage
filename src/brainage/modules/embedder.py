@@ -8,11 +8,27 @@ from torch import nn
 from brainage.modules.blocks import ConvBlock, GlobalPool3d, ResBlock, make_act, make_conv, make_norm, pooled_projection
 
 
-class Encoder(nn.Module):
-    """Volume ``(B, in_channels, X, Y, Z)`` -> vector ``(B, embed_dim)``: stem, stages joined by stride-2 convs, pooled projection.
+def stage_strides(strides: int | Sequence[int], n_stages: int) -> list[int]:
+    """Per-stage downsampling stride: an int is used for every stage after the first (which keeps stride 1)."""
+    out = [1] + [int(strides)] * (n_stages - 1) if isinstance(strides, int) else [int(x) for x in strides]
+    if len(out) != n_stages or min(out) < 1:
+        raise ValueError(f"strides must give a stride >= 1 for each of the {n_stages} stages, got {out}")
+    return out
 
-    ``pooled=False`` drops the projection and returns the feature map ``(B, widths[-1], ...)`` for
-    ``SpatialFusionEmbedder``; layer indices are unchanged, so existing checkpoints still load.
+
+def stage_blocks(blocks: int | Sequence[int], n_stages: int) -> list[int]:
+    """Per-stage block count: an int is used for every stage."""
+    out = [int(blocks)] * n_stages if isinstance(blocks, int) else [int(b) for b in blocks]
+    if len(out) != n_stages or min(out) < 1:
+        raise ValueError(f"blocks must give >= 1 block for each of the {n_stages} stages, got {out}")
+    return out
+
+
+class Encoder(nn.Module):
+    """Volume ``(B, in_channels, X, Y, Z)`` -> vector ``(B, embed_dim)``: conv stem, stages joined by strided convs, pooled projection.
+
+    One stage per entry of ``widths``, each with ``blocks`` blocks (int or one per stage). ``pooled=False``
+    drops the projection and returns the feature map ``(B, widths[-1], ...)`` for ``SpatialFusionEmbedder``.
     """
 
     def __init__(
@@ -20,9 +36,11 @@ class Encoder(nn.Module):
         block: Callable[..., nn.Module],
         in_channels: int = 1,
         widths: Sequence[int] = (16, 32, 64, 128),
-        blocks_per_stage: int = 1,
-        embed_dim: int = 128,
+        blocks: int | Sequence[int] = 1,
+        strides: int | Sequence[int] = 2,
+        embed_dim: int | None = None,
         norm_num_groups: int = 8,
+        norm: str = "batch",
         norm_eps: float = 1e-6,
         activation: str = "SiLU",
         dropout: float = 0.0,
@@ -31,13 +49,16 @@ class Encoder(nn.Module):
     ):
         super().__init__()
         widths = [int(w) for w in widths]
-        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation)
+        embed_dim = widths[-1] if embed_dim is None else int(embed_dim)  # default: the last width
+        blocks = stage_blocks(blocks, len(widths))
+        strides = stage_strides(strides, len(widths))
+        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation, norm=norm)
         layers: list[nn.Module] = [make_conv(in_channels, widths[0])]
         prev = widths[0]
-        for i, width in enumerate(widths):
+        for i, (width, n, stride) in enumerate(zip(widths, blocks, strides)):
             if i > 0:
-                layers.append(make_conv(prev, width, kernel_size=3, stride=2))
-            layers += [block(in_channels=width, out_channels=width, **block_kwargs) for _ in range(blocks_per_stage)]
+                layers.append(make_conv(prev, width, kernel_size=3, stride=stride))
+            layers += [block(in_channels=width, out_channels=width, **block_kwargs) for _ in range(n)]
             prev = width
         if pooled:
             layers += pooled_projection(prev, embed_dim, dropout=dropout, pooling=pooling, **block_kwargs)
@@ -65,14 +86,11 @@ class ResEncoder(Encoder):
 
 
 class ResNetEncoder(nn.Module):
-    """ResNet-style volume encoder ``(B, in_channels, X, Y, Z) -> (B, embed_dim)`` (He et al. 2016, pre-activation blocks).
+    """ResNet-style volume encoder ``(B, in_channels, X, Y, Z) -> (B, embed_dim)`` (He et al. 2016, arXiv:1512.03385; pre-activation blocks, arXiv:1603.05027).
 
-    Stem (``stem_kernel`` conv with ``stem_stride``, norm, act, optional 3x3x3 stride-2 max pool), then one stage
-    per width whose first ``ResBlock`` downsamples with stride 2 (except the first stage), then the pooled
-    projection. ``blocks`` is the number of blocks per stage (an int: the same for all stages).
-    ``embed_dim=None`` drops the final linear: the embedding is the pooled features, ``widths[-1] * pool factor``.
-    ``pooled=False`` drops the projection and returns the feature map ``(B, widths[-1], ...)`` for
-    ``SpatialFusionEmbedder``.
+    Stem (conv, norm, act, optional max pool), then one stage per width whose first ``ResBlock`` downsamples
+    by its stride, then the pooled projection. ``embed_dim=None`` drops the final linear: the embedding is
+    the pooled features, ``widths[-1] * pool factor``. ``pooled=False`` returns the feature map instead.
     """
 
     def __init__(
@@ -80,11 +98,13 @@ class ResNetEncoder(nn.Module):
         in_channels: int = 1,
         widths: Sequence[int] = (64, 128, 256, 512),
         blocks: int | Sequence[int] = (2, 2, 2, 2),
+        strides: int | Sequence[int] = 2,
         stem_kernel: int = 7,
         stem_stride: int = 2,
         stem_pool: bool = True,
         embed_dim: int | None = None,
         norm_num_groups: int = 8,
+        norm: str = "batch",
         norm_eps: float = 1e-5,
         activation: str = "ReLU",
         dropout: float = 0.0,
@@ -93,13 +113,12 @@ class ResNetEncoder(nn.Module):
     ):
         super().__init__()
         widths = [int(w) for w in widths]
-        blocks = [int(blocks)] * len(widths) if isinstance(blocks, int) else [int(b) for b in blocks]
-        if len(blocks) != len(widths) or min(blocks) < 1:
-            raise ValueError(f"blocks must give >= 1 block for each of the {len(widths)} stages, got {blocks}")
-        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation)
+        blocks = stage_blocks(blocks, len(widths))
+        strides = stage_strides(strides, len(widths))
+        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation, norm=norm)
         stem: list[nn.Module] = [
             make_conv(in_channels, widths[0], stem_kernel, stem_stride),
-            make_norm(widths[0], norm_num_groups, norm_eps),
+            make_norm(widths[0], norm_num_groups, norm_eps, norm),
             make_act(activation),
         ]
         if stem_pool:
@@ -107,8 +126,8 @@ class ResNetEncoder(nn.Module):
         self.stem = nn.Sequential(*stem)
         stages = []
         prev = widths[0]
-        for i, (width, n) in enumerate(zip(widths, blocks)):
-            stage = [ResBlock(prev, width, stride=1 if i == 0 else 2, **block_kwargs)]
+        for width, n, stride in zip(widths, blocks, strides):
+            stage = [ResBlock(prev, width, stride=stride, **block_kwargs)]
             stage += [ResBlock(width, width, **block_kwargs) for _ in range(n - 1)]
             stages.append(nn.Sequential(*stage))
             prev = width
@@ -223,12 +242,13 @@ class SpatialFusionEmbedder(MultiChannelBase):
         mode: str = "concat",
         fusion_width: int | None = None,
         fusion_blocks: int = 1,
-        embed_dim: int = 128,
+        embed_dim: int | None = None,
         shared: bool = False,
         channel_dropout: float = 0.0,
         dropout: float = 0.0,
         pooling: str = "avg",
         norm_num_groups: int = 8,
+        norm: str = "batch",
         norm_eps: float = 1e-6,
         activation: str = "SiLU",
     ):
@@ -244,9 +264,12 @@ class SpatialFusionEmbedder(MultiChannelBase):
         else:
             self.gate = make_conv(n * width, n, kernel_size=1)
             self.fuse = nn.Identity() if width == fusion_width else make_conv(width, fusion_width, kernel_size=1)
-        norm_act = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation)
-        self.blocks = nn.Sequential(*[ResBlock(fusion_width, fusion_width, **norm_act) for _ in range(fusion_blocks)])
-        self.tail = nn.Sequential(*pooled_projection(fusion_width, embed_dim, dropout=dropout, pooling=pooling, **norm_act))
+        embed_dim = fusion_width if embed_dim is None else int(embed_dim)  # default: the fusion width
+        block_kwargs = dict(norm_num_groups=norm_num_groups, norm_eps=norm_eps, activation=activation, norm=norm)
+        self.blocks = nn.Sequential(*[ResBlock(fusion_width, fusion_width, **block_kwargs) for _ in range(fusion_blocks)])
+        self.tail = nn.Sequential(
+            *pooled_projection(fusion_width, embed_dim, dropout=dropout, pooling=pooling, **block_kwargs)
+        )
         self.embed_dim = self.out_features = embed_dim
 
     def forward(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:

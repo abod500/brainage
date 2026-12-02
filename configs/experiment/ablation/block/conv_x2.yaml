@@ -1,5 +1,5 @@
 # @package _global_
-# Block ablation: plain ConvBlock, 2 blocks/stage
+# Block ablation: plain conv-norm-act ConvBlock (no skip), 2 blocks/stage
 defaults:
   - override /model/embedder: conv
   - _self_
@@ -7,4 +7,4 @@ defaults:
 model:
   embedder:
     encoder:
-      blocks_per_stage: 2
+      blocks: 2

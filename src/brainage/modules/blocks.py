@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 POOLINGS = ("avg", "max", "avgmax")
+NORMS = ("batch", "group", "instance", "layer")
 
 
 def make_conv(in_channels: int, out_channels: int, kernel_size: int = 3, stride: int = 1) -> nn.Conv3d:
@@ -16,11 +17,25 @@ def make_act(name: str) -> nn.Module:
     return getattr(nn, name)()
 
 
-def make_norm(num_channels: int, num_groups: int, eps: float) -> nn.GroupNorm:
-    """GroupNorm (no batch statistics, so it suits the small batches of 3D volumes)."""
+def make_norm(num_channels: int, num_groups: int, eps: float, norm: str = "batch") -> nn.Module:
+    """Normalization layer: ``batch`` | ``group`` | ``instance`` | ``layer`` (GroupNorm with one group).
+
+    ``batch``: Ioffe & Szegedy 2015 (arXiv:1502.03167); ``group``: Wu & He 2018 (arXiv:1803.08494), bias-free;
+    ``instance``: Ulyanov et al. 2016 (arXiv:1607.08022); ``layer``: Ba et al. 2016 (arXiv:1607.06450).
+    ``num_groups`` is only used by ``group``. ``batch`` depends on batch statistics (poor at batch size 1);
+    the others do not.
+    """
+    if norm == "batch":
+        return nn.BatchNorm3d(num_channels, eps=eps)
+    if norm == "instance":
+        return nn.InstanceNorm3d(num_channels, eps=eps, affine=True)
+    if norm == "layer":
+        num_groups = 1
+    elif norm != "group":
+        raise ValueError(f"norm must be one of {NORMS}, got {norm!r}")
     if num_channels % num_groups:
         raise ValueError(f"{num_channels} channels are not divisible by norm_num_groups={num_groups}")
-    return nn.GroupNorm(num_groups, num_channels, eps=eps, affine=True)
+    return nn.GroupNorm(num_groups, num_channels, eps=eps, affine=True, bias=False)
 
 
 class GlobalPool3d(nn.Module):
@@ -56,6 +71,7 @@ def pooled_projection(
     activation: str,
     dropout: float,
     pooling: str,
+    norm: str = "batch",
 ) -> list[nn.Module]:
     """Feature map -> vector: norm, act, global pool, flatten, dropout, linear.
 
@@ -63,7 +79,7 @@ def pooled_projection(
     """
     pool = GlobalPool3d(pooling)
     layers = [
-        make_norm(in_channels, norm_num_groups, norm_eps),
+        make_norm(in_channels, norm_num_groups, norm_eps, norm),
         make_act(activation),
         pool,
         nn.Flatten(),
@@ -90,12 +106,13 @@ class ResBlock(nn.Module):
         norm_eps: float = 1e-6,
         activation: str = "SiLU",
         stride: int = 1,
+        norm: str = "batch",
     ):
         super().__init__()
         out_channels = in_channels if out_channels is None else out_channels
-        self.norm1 = make_norm(in_channels, norm_num_groups, norm_eps)
+        self.norm1 = make_norm(in_channels, norm_num_groups, norm_eps, norm)
         self.conv1 = make_conv(in_channels, out_channels, stride=stride)
-        self.norm2 = make_norm(out_channels, norm_num_groups, norm_eps)
+        self.norm2 = make_norm(out_channels, norm_num_groups, norm_eps, norm)
         self.conv2 = make_conv(out_channels, out_channels)
         self.act = make_act(activation)
         identity = in_channels == out_channels and stride == 1
@@ -117,15 +134,16 @@ class ConvBlock(nn.Module):
         norm_num_groups: int = 8,
         norm_eps: float = 1e-6,
         activation: str = "SiLU",
+        norm: str = "batch",
     ):
         super().__init__()
         out_channels = in_channels if out_channels is None else out_channels
         self.layers = nn.Sequential(
             make_conv(in_channels, out_channels),
-            make_norm(out_channels, norm_num_groups, norm_eps),
+            make_norm(out_channels, norm_num_groups, norm_eps, norm),
             make_act(activation),
             make_conv(out_channels, out_channels),
-            make_norm(out_channels, norm_num_groups, norm_eps),
+            make_norm(out_channels, norm_num_groups, norm_eps, norm),
             make_act(activation),
         )
 
