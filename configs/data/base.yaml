@@ -1,6 +1,7 @@
 data_dir: data/ # replaced by compute_node
-label_dir: subject_age_distribution.csv
-image_dir: MPM_skullstripped_anonymized_v3_subsample_350_unique
+# data_dir is the dataset folder: metadata/, MPM/images/<patient>/SCAN*/, MPRAGE/images/<patient>/SCAN*/
+label_dir: metadata/scan_metadata.csv # first two columns: patient id, age
+image_dir: . # searched as */images/<patient>/*/*_<channel token>.nii.gz
 channels: ${channels}
 seed: ${seed}
 
@@ -14,3 +15,10 @@ resol: 1.0 # isotropic voxel size (mm) after the crop
 scale_percentile: 99.5
 flip_prob: 0.5
 flip_axes: [2] # axis 2 is left-right
+
+# intensities of these channels are clipped up to the given value (MT and R2s have negative values); keys are channels
+clip_min:
+  MT: 0.0
+  R2s: 0.0
+exclude: [] # patients to leave out
+exclude_file: null # CSV with a `patient` column, e.g. the bad_subjects.csv of scripts/check_data.py

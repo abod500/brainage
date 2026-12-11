@@ -14,7 +14,7 @@ from torchio.data import SubjectsLoader
 from tqdm import tqdm
 
 from brainage.data.stats import foreground_percentiles
-from brainage.data.transforms import ChannelScale, RoundedResample
+from brainage.data.transforms import ChannelScale, ClipMin, RoundedResample
 
 
 def load_patients(label_path) -> xr.Dataset:
@@ -25,14 +25,25 @@ def load_patients(label_path) -> xr.Dataset:
     return xr.Dataset.from_dataframe(ages.to_frame()).set_coords("age")
 
 
+def find_image(image_root: Path, patient: str, token: str) -> Path | None:
+    """The ``<image_root>/<modality>/images/<patient>/<scan>/*_<token>.nii[.gz]`` file of a patient, if any.
+
+    ``<modality>`` is MPM (R1, MT, R2s) or MPRAGE (the structural scan): the token alone picks the file.
+    A ``.nii.gz`` is preferred over a plain ``.nii`` and the lowest scan number over the others.
+    """
+    files = sorted(image_root.glob(f"*/images/{patient}/*/*_{token}.nii*"), key=lambda f: (f.suffix != ".gz", str(f)))
+    return files[0] if files else None
+
+
 def preprocessing_from_metrics(metrics: xr.Dataset) -> dict:
-    """The ``channels`` / ``crop`` / ``resol`` / ``scale_percentile`` a metrics file was made with."""
+    """The ``channels`` / ``crop`` / ``resol`` / ``scale_percentile`` / ``clip_min`` a metrics file was made with."""
     channels = json.loads(metrics.attrs["channels"])
     return {
         "channels": list(channels) if all(k == v for k, v in channels.items()) else channels,
         "crop": [int(c) for c in metrics.attrs["crop"]] if "crop" in metrics.attrs else None,
         "resol": float(metrics.attrs["resol"]),
         "scale_percentile": float(metrics.attrs["scale_percentile"]),
+        "clip_min": json.loads(metrics.attrs["clip_min"]) if "clip_min" in metrics.attrs else None,
     }
 
 
@@ -48,8 +59,10 @@ class Partition:
 class BrainDataModule(L.LightningDataModule):
     """Base datamodule; subclasses implement ``_partition_subjects``.
 
-    ``channels`` is a list of filename tokens (``<patient>*<token>*nii.gz``, each also the batch key)
-    or a ``{key: token}`` mapping. ``__init__`` only stores config values; ``setup`` does the work and
+    ``channels`` is a list of filename tokens (``<image_dir>/*/images/<patient>/*/*_<token>.nii.gz``, e.g. R1, MT,
+    R2s from MPM and MPRAGE for the structural scan; each also the batch key) or a ``{key: token}`` mapping.
+    ``clip_min`` maps a channel key to a value its intensities are clipped up to (e.g. MT / R2s to 0).
+    Patients with a missing channel file, and those in ``exclude`` / ``exclude_file``, are dropped. ``__init__`` only stores config values; ``setup`` does the work and
     leaves ``self.metrics``, an xarray with the split, channel scales and preprocessing attributes.
     """
 
@@ -69,6 +82,9 @@ class BrainDataModule(L.LightningDataModule):
         crop: list[int] | None = None,
         flip_prob: float = 0.0,
         flip_axes: list[int] | int = 0,
+        clip_min: dict[str, float] | None = None,
+        exclude: list[str] | None = None,
+        exclude_file: str | None = None,
     ):
         super().__init__()
         self.batch_size = batch_size
@@ -86,6 +102,11 @@ class BrainDataModule(L.LightningDataModule):
         self.seed = seed
         self.scale_percentile = scale_percentile
         self.crop = None if crop is None else tuple(int(c) for c in crop)
+        # only the channels in use, so one config serves any subset of channels
+        self.clip_min = {str(k): float(v) for k, v in (clip_min or {}).items() if str(k) in self.channels}
+        self.exclude = set(exclude or [])
+        if exclude_file is not None:  # CSV from scripts/check_data.py: a ``patient`` column
+            self.exclude |= set(pd.read_csv(exclude_file)["patient"])
         self.patients_ds = None
         self.patients = None
         self.subjects = None
@@ -97,14 +118,24 @@ class BrainDataModule(L.LightningDataModule):
 
     def prepare_dataset(self):
         """Read the labels and build one ``tio.Subject`` per patient (loaded now only if ``preload``)."""
-        self.patients_ds = load_patients(self.label_dir)
-        self.patients = self.patients_ds.patient.values.tolist()
+        patients_ds = load_patients(self.label_dir)
+        keep, files = [], {}
+        for patient in patients_ds.patient.values.tolist():
+            if patient in self.exclude:
+                continue
+            found = {name: find_image(self.image_dir, patient, token) for name, token in self.channels.items()}
+            if any(f is None for f in found.values()):
+                print(f"dropping {patient}: no file for {[n for n, f in found.items() if f is None]}")
+                continue
+            keep.append(patient)
+            files[patient] = found
+        if len(keep) < patients_ds.sizes["patient"]:
+            print(f"{len(keep)} / {patients_ds.sizes['patient']} patients kept")
+        self.patients_ds = patients_ds.sel(patient=keep)
+        self.patients = keep
         self.subjects = []
         for patient, age in zip(self.patients, self.patients_ds.age.values):
-            images = {
-                name: tio.ScalarImage(self.image_dir.glob(f"{patient}*{token}*nii.gz"))
-                for name, token in self.channels.items()
-            }
+            images = {name: tio.ScalarImage(path) for name, path in files[patient].items()}
             self.subjects.append(tio.Subject(**images, name=patient, age=age))
         if self.preload:
             for subject in tqdm(self.subjects):
@@ -112,12 +143,17 @@ class BrainDataModule(L.LightningDataModule):
 
     def compute_channel_scales(self, subjects: list[tio.Subject]) -> dict[str, float]:
         """``scale_percentile`` of each channel's foreground (non-zero, i.e. skull-stripped brain) voxels."""
-        return foreground_percentiles(subjects, list(self.channels), self.scale_percentile, unload=not self.preload)
+        return foreground_percentiles(
+            subjects, list(self.channels), self.scale_percentile, unload=not self.preload, clip_min=self.clip_min
+        )
 
     def get_preprocessing_transform(self) -> tio.Compose:
-        """Optional crop, resample to ``resol`` mm, divide by the channel scales."""
+        """Optional crop, resample to ``resol`` mm, clip to ``clip_min``, divide by the channel scales."""
         steps = [] if self.crop is None else [tio.Crop(self.crop)]
-        steps += [RoundedResample(self.resol, antialias=True), ChannelScale(self.channel_scales)]
+        steps += [RoundedResample(self.resol, antialias=True)]
+        if self.clip_min:  # after the resampling, whose interpolation can bring back small negative values
+            steps += [ClipMin(self.clip_min)]
+        steps += [ChannelScale(self.channel_scales)]
         return tio.Compose(steps)
 
     def get_augmentation_transform(self) -> tio.Compose:
@@ -177,6 +213,7 @@ class BrainDataModule(L.LightningDataModule):
             "resol": self.resol,
             "scale_percentile": self.scale_percentile,
             "channels": json.dumps(self.channels),
+            "clip_min": json.dumps(self.clip_min),
         }
         if self.crop is not None:
             attrs["crop"] = list(self.crop)

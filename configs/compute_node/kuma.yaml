@@ -14,7 +14,7 @@ trainer:
   devices: ${hydra:launcher.gpus_per_node} # several GPUs -> DDP, one SLURM task per GPU
 
 data:
-  data_dir: /work/cs-433/abdelwah/brainage/data
+  data_dir: /scratch/abdelwah/brainage/data/BALANCED_350_AGE_40_80
   num_workers: ${hydra:launcher.cpus_per_task}
 
 hydra:

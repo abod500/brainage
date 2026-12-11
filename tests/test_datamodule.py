@@ -20,7 +20,7 @@ def kwargs(data_dir: Path, **extra) -> dict:
         batch_size=3,
         data_dir=str(data_dir),
         label_dir="labels.csv",
-        image_dir="images",
+        image_dir=".",
         num_workers=0,
         channels=SUFFIX,
         resol=1.0,
@@ -185,7 +185,7 @@ def test_hydra_configs_instantiate_and_load(data_dir, name, cls):
                 f"data={name}",
                 f"data.data_dir={data_dir}",
                 "data.label_dir=labels.csv",
-                "data.image_dir=images",
+                "data.image_dir=.",
                 "data.batch_size=2",
                 "data.crop=null",  # the real crop does not fit the tiny synthetic volumes
                 "data.resol=1.0",

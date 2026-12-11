@@ -16,7 +16,7 @@ empty_cache_every_n_steps: 0 # 0: off
 matmul_precision: highest # highest | high | medium: float32 matmuls on Tensor Cores (TF32 / bf16), faster, less precise
 
 seed: 0 # patient split + seed_everything
-channels: [R1, MT, R2S] # filename tokens (also the batch keys), or a {key: token} mapping
+channels: [R1, MT, R2s] # filename tokens (also the batch keys), or a {key: token} mapping
 train_val_ratio: 0.8 # data=random only
 age_target: zscore # scale: age / percentile | zscore: (age - mean) / std; both from the train ages only
 sweep_keys: [] # set by `uv run brainage` to the keys the command line sweeps; they name the job folders

@@ -233,7 +233,7 @@ uv sync                  # creates .venv on the shared filesystem; the jobs use 
 uv run wandb login       # only for trainer/logger=wandb | csv_wandb; the key is saved in ~/.netrc
 ```
 
-The data path is fixed in `kuma.yaml` (`data.data_dir: /work/cs-433/abdelwah/brainage/data`). If your data
+The data path is fixed in `kuma.yaml` (`data.data_dir: /scratch/abdelwah/brainage/data/BALANCED_350_AGE_40_80`). If your data
 is somewhere else, pass `data.data_dir=<path>`.
 
 ### Submit

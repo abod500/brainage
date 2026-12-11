@@ -25,7 +25,7 @@ TINY = ["model.embedder.encoder.widths=[8,16]", "model.embedder.encoder.embed_di
 def data_overrides(data_dir, data="random"):
     return [
         f"data={data}",
-        f"data.data_dir={data_dir}", "data.label_dir=labels.csv", "data.image_dir=images",
+        f"data.data_dir={data_dir}", "data.label_dir=labels.csv", "data.image_dir=.",
         "data.crop=null", "data.batch_size=3", "data.num_workers=0",
         "trainer.max_epochs=2", "trainer.accelerator=cpu", "trainer.log_every_n_steps=1",
         "model.age_scale=null",  # compute it, whatever the config default is

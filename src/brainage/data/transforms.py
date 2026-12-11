@@ -19,6 +19,20 @@ class ChannelScale(tio.IntensityTransform):
         return subject
 
 
+class ClipMin(tio.IntensityTransform):
+    """Clip each listed channel from below (``{channel: minimum}``), e.g. to remove negative MT / R2s values."""
+
+    def __init__(self, minimums: dict[str, float], **kwargs):
+        super().__init__(**kwargs)
+        self.minimums = dict(minimums)
+        self.args_names = ["minimums"]
+
+    def apply_transform(self, subject: tio.Subject) -> tio.Subject:
+        for name, minimum in self.minimums.items():
+            subject[name].set_data(subject[name].data.clamp(min=minimum))
+        return subject
+
+
 class RoundedResample(tio.Resample):
     """``tio.Resample`` that rounds the output size instead of flooring it.
 
