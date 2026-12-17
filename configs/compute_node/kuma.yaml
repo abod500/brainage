@@ -7,14 +7,14 @@ defaults:
 matmul_precision: high # L40S Tensor Cores (TF32)
 # /work is near its quota: checkpoints go to /scratch (no backup, files older than 30 days are deleted);
 # config.yaml, metrics.pt, logs and evals stay in runs/<name>
-checkpoints_dir: /scratch/abdelwah/brainage/runs
+checkpoints_dir: /scratch/vallado/brainage/runs
 
 trainer:
   accelerator: gpu
   devices: ${hydra:launcher.gpus_per_node} # several GPUs -> DDP, one SLURM task per GPU
 
 data:
-  data_dir: /scratch/abdelwah/brainage/data/BALANCED_350_AGE_40_80
+  data_dir: /scratch/vallado/brainage/data/BALANCED_350_AGE_40_80
   num_workers: ${hydra:launcher.cpus_per_task}
 
 hydra:
